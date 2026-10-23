@@ -4,6 +4,8 @@ from collections import defaultdict
 from contextlib import contextmanager
 import gzip
 import logging
+import struct
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -59,7 +61,7 @@ def iter_ms1_spectra(input_file_path):
 
 def iter_all_spectra(input_file_path):
     with open_mzml_source(input_file_path) as mzml_source:
-        for spec in mzml.read(mzml_source):
+        for spec in _NumpressCompatibleMzML(source=mzml_source):
             yield spec
 
 
@@ -305,13 +307,36 @@ def get_hills_features_from_hills_npz(npz_path):
 
 
 
-class MS1OnlyMzML(mzml.MzML): 
+class _NumpressCompatibleMzML(mzml.MzML):
+    """Read mzML arrays, including single-value Numpress linear payloads.
+
+    The MS1 and full-spectrum readers use this base to handle the valid
+    12-byte singleton that some pynumpress versions reject. Other payloads
+    retain Pyteomics' decoding and error handling.
+    """
+
+    def _decompress(self, source, compression_type=None):
+        """Decode binary bytes, handling only the linear singleton edge case."""
+        linear = 'MS-Numpress linear prediction compression'
+        if compression_type not in (linear, linear + ' followed by zlib compression'):
+            return super()._decompress(source, compression_type)
+        payload = zlib.decompress(source) if compression_type != linear else source
+        if len(payload) == 12:
+            fixed_point = struct.unpack('>d', payload[:8])[0]
+            if not np.isfinite(fixed_point) or fixed_point <= 0:
+                raise ValueError('Invalid Numpress linear fixed point')
+            value = struct.unpack('<I', payload[8:])[0] / fixed_point
+            return np.array([value], dtype=np.float64)
+        return super()._decompress(payload, linear)
+
+
+class MS1OnlyMzML(_NumpressCompatibleMzML):
      _default_iter_path = '//spectrum[./*[local-name()="cvParam" and @name="ms level" and @value="1"]]' 
      _use_index = False 
      _iterative = False
 
 
-class MS1AndMetadataMzML(mzml.MzML):
+class MS1AndMetadataMzML(_NumpressCompatibleMzML):
     """Decode peak arrays only for MS1 while retaining MS2 XML metadata."""
 
     _default_iter_path = "//spectrum"
