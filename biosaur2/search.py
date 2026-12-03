@@ -499,10 +499,22 @@ Advanced output notes:
         help='input files: mzML (.mzML/.mzML.gz) or hills (Experimental) (.hills.tsv/.hills.parquet/.hills.npz)',
         nargs='+',
     )
+    parser.add_argument(
+        '--rt-min-sec', type=float, default=argparse.SUPPRESS,
+        help='inclusive lower retention time in seconds for legacy mzML detection',
+    )
+    parser.add_argument(
+        '--rt-max-sec', type=float, default=argparse.SUPPRESS,
+        help='inclusive upper retention time in seconds for legacy mzML detection',
+    )
     parser.add_argument('-mini', help=_advanced_help(show_all, 'minimum centroid intensity considered during hill detection'), default=1, type=float)
     parser.add_argument('-minmz', help=_advanced_help(show_all, 'lower m/z boundary for MS1 feature detection'), default=350, type=float)
     parser.add_argument('-maxmz', help=_advanced_help(show_all, 'upper m/z boundary for MS1 feature detection'), default=1500, type=float)
     parser.add_argument('-pasefmini', help=_advanced_help(show_all, 'minimum intensity after combining PASEF/ion-mobility hills'), default=100, type=float)
+    parser.add_argument(
+        '--pasef-float64', action='store_true', default=argparse.SUPPRESS,
+        help=_advanced_help(show_all, 'enable fast float64 accumulation during PASEF centroiding'),
+    )
     parser.add_argument('-htol', help=_advanced_help(show_all, 'maximum point-to-hill m/z deviation in ppm'), default=8, type=float)
     parser.add_argument('-itol', help=_advanced_help(show_all, 'maximum isotope-envelope mass deviation in ppm'), default=8, type=float)
     parser.add_argument('-ignore_iso_calib', help=_advanced_help(show_all, 'disable run-specific isotope mass-error calibration and use configured tolerances'), action='store_true')
@@ -797,6 +809,17 @@ def _run_rescue(arguments):
 
 def _run_with_parser(parser):
     args = vars(parser.parse_args())
+    rt_min, rt_max = args.get('rt_min_sec'), args.get('rt_max_sec')
+    if rt_min is not None or rt_max is not None:
+        for name, bound in (('--rt-min-sec', rt_min), ('--rt-max-sec', rt_max)):
+            if bound is not None and (not math.isfinite(bound) or bound < 0):
+                parser.error('%s must be a finite nonnegative number.' % name)
+        if rt_min is not None and rt_max is not None and rt_min > rt_max:
+            parser.error('--rt-min-sec cannot exceed --rt-max-sec.')
+        if args['feature_mode'] != 'legacy' or args['dia'] or args['dia2'] or any(
+            not _is_mzml_input(path) for path in args['files']
+        ):
+            parser.error('Retention-time bounds require the legacy mzML feature workflow.')
     args['format'] = args['format'] or (
         'parquet' if args['feature_mode'] == 'hybrid' else 'tsv'
     )

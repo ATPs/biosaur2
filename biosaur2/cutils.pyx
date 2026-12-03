@@ -1,10 +1,11 @@
 cimport cython
 import numpy as np
 cimport numpy as np
-from libc.math cimport NAN, log1p, sqrt
+from libc.limits cimport INT_MAX, INT_MIN
+from libc.math cimport NAN, fabs, isfinite, log1p, sqrt
 import itertools
 import math
-from collections import Counter, defaultdict
+from collections import defaultdict
 from copy import copy
 
 np.import_array()
@@ -844,6 +845,125 @@ def find_apex(np.ndarray tmp_intensity, np.ndarray tmp_rts, float rt_msms, bint 
     return i_apex, rt_apex, tmp_rts_masked[0], tmp_rts_masked[-1], pep_xic
 
 
+cdef tuple _pasef_bins(np.ndarray mz, np.ndarray mobility, float mz_step, float mobility_step):
+    return (mz / mz_step).astype(int), (mobility / mobility_step).astype(int)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+cdef Py_ssize_t _centroid_pasef_peaks(
+    const np.int64_t[::1] mz_bins, const np.int64_t[::1] mobility_bins,
+    const double[::1] mz, const double[::1] intensity, const double[::1] mobility,
+    const float[::1] mz_tolerances, float mobility_tolerance, float min_intensity,
+    int min_points, bint mz_is_float32, bint mobility_is_float32,
+    double[:, ::1] output,
+) noexcept nogil:
+    """Walk the original bins and accumulate each centroid in float64."""
+    cdef Py_ssize_t peak = 0, following, count, written = 0, size = mz.shape[0]
+    cdef np.int64_t mz_bin, mobility_bin
+    cdef float mz_tolerance, rounded_intensity
+    cdef double total, weighted_mz, weighted_mobility, weight, difference
+
+    while peak < size:
+        mz_bin = mz_bins[peak]
+        mobility_bin = mobility_bins[peak]
+        mz_tolerance = mz_tolerances[peak]
+        total = intensity[peak]
+        weighted_mz = mz[peak] * total
+        weighted_mobility = mobility[peak] * total
+        count = 1
+
+        # Keep the seed bins and m/z tolerance while advancing the comparison peak.
+        following = peak + 1
+        while following < size and mz_bins[following] - mz_bin <= 1:
+            if -1 <= mobility_bins[following] - mobility_bin <= 1:
+                difference = mz[peak] - mz[following]
+                if mz_is_float32:
+                    difference = <float>difference
+                if fabs(difference) <= mz_tolerance:
+                    difference = mobility[peak] - mobility[following]
+                    if mobility_is_float32:
+                        difference = <float>difference
+                    if fabs(difference) <= mobility_tolerance:
+                        weight = intensity[following]
+                        total += weight
+                        weighted_mz += mz[following] * weight
+                        weighted_mobility += mobility[following] * weight
+                        count += 1
+                        peak = following
+            following += 1
+
+        rounded_intensity = <float>total
+        if count >= min_points and rounded_intensity >= min_intensity:
+            if count == 1:
+                output[0, written] = <float>mz[peak]
+                output[2, written] = <float>mobility[peak]
+            else:
+                if total == 0 or not (
+                    isfinite(total) and isfinite(weighted_mz) and isfinite(weighted_mobility)
+                ):
+                    return -1
+                output[0, written] = <float>(weighted_mz / total)
+                output[2, written] = <float>(weighted_mobility / total)
+            output[1, written] = rounded_intensity
+            written += 1
+        peak += 1
+    return written
+
+
+def centroid_pasef_scan_fast(
+    dict spectrum, float mz_step, float hill_mz_accuracy,
+    float ion_mobility_accuracy, float pasefmini, int pasefminlh,
+):
+    """Centroid finite float32/float64 arrays, or return None for legacy handling."""
+    cdef np.ndarray mz = spectrum['m/z array']
+    cdef np.ndarray intensity = spectrum['intensity array']
+    cdef np.ndarray mobility = spectrum['mean inverse reduced ion mobility array']
+    cdef Py_ssize_t size = mz.shape[0] if mz.ndim else 0
+    float_dtypes = (np.dtype(np.float32), np.dtype(np.float64))
+    if not size or any(
+        array.ndim != 1 or len(array) != size or array.dtype not in float_dtypes
+        or not np.isfinite(array).all()
+        for array in (mz, intensity, mobility)
+    ):
+        return None
+    if mz_step <= 0 or not isfinite(mz_step) or intensity.min() < 0:
+        return None
+    cdef float mobility_step = mobility.max() * ion_mobility_accuracy
+    if mobility_step <= 0 or not isfinite(mobility_step):
+        return None
+    with np.errstate(over='ignore', invalid='ignore'):
+        mz_bins, mobility_bins = _pasef_bins(mz, mobility, mz_step, mobility_step)
+    if any(bins.min() < INT_MIN or bins.max() > INT_MAX for bins in (mz_bins, mobility_bins)):
+        return None
+
+    order = np.argsort(mz_bins)
+    # Match the reference's NumPy scalar promotion before rounding the tolerance.
+    mz_tolerance_dtype = (mz[0] * 1e-6).dtype
+    tolerances = mz[order].astype(mz_tolerance_dtype, copy=False) * 1e-6 * hill_mz_accuracy
+    cdef const float[::1] ordered_tolerances = np.ascontiguousarray(tolerances, dtype=np.float32)
+    cdef const np.int64_t[::1] ordered_mz_bins = np.ascontiguousarray(mz_bins[order], dtype=np.int64)
+    cdef const np.int64_t[::1] ordered_mobility_bins = np.ascontiguousarray(mobility_bins[order], dtype=np.int64)
+    cdef const double[::1] ordered_mz = np.ascontiguousarray(mz[order], dtype=np.float64)
+    cdef const double[::1] ordered_intensity = np.ascontiguousarray(intensity[order], dtype=np.float64)
+    cdef const double[::1] ordered_mobility = np.ascontiguousarray(mobility[order], dtype=np.float64)
+    cdef bint mz_is_float32 = mz.dtype == np.float32
+    cdef bint mobility_is_float32 = mobility.dtype == np.float32
+    result = np.empty((3, size), dtype=np.float64)
+    cdef double[:, ::1] output = result
+    cdef Py_ssize_t written
+    with nogil:
+        written = _centroid_pasef_peaks(
+            ordered_mz_bins, ordered_mobility_bins, ordered_mz, ordered_intensity,
+            ordered_mobility, ordered_tolerances, ion_mobility_accuracy, pasefmini,
+            pasefminlh, mz_is_float32, mobility_is_float32, output,
+        )
+    if written < 0:
+        return None
+    return tuple(result[:, :written].copy())
+
+
 @cython.cdivision(True)
 @cython.boundscheck(False)
 @cython.wraparound(True)
@@ -864,8 +984,7 @@ def centroid_pasef_scan(dict scandict, float mz_step, float hill_mz_accuracy, fl
 
     ion_mobility_step = max(ion_mobility_ar) * ion_mobility_accuracy
 
-    ion_mobility_ar_fast = (ion_mobility_ar/ion_mobility_step).astype(int)
-    mz_ar_fast = (mz_ar/mz_step).astype(int)
+    mz_ar_fast, ion_mobility_ar_fast = _pasef_bins(mz_ar, ion_mobility_ar, mz_step, ion_mobility_step)
 
     idx = np.argsort(mz_ar_fast)
     mz_ar_fast = mz_ar_fast[idx]
@@ -949,79 +1068,140 @@ def centroid_pasef_scan(dict scandict, float mz_step, float hill_mz_accuracy, fl
     return mz_ar_new, intensity_ar_new, ion_mobility_ar_new
 
 
+def order_hill_points(dict hills, int minimum_length, bint splitting):
+    """Filter short hills and group points by the existing hill/scan sort key."""
+    hill_ids = np.asarray(hills['hills_idx_array'])
+    scan_ids = np.asarray(hills['scan_idx_array'])
+    point_ids = np.asarray(hills['orig_idx_array'])
+    labels, inverse, lengths = np.unique(hill_ids, return_inverse=True, return_counts=True)
+    retained = lengths >= minimum_length
+    keep = retained[inverse]
+    hill_ids = hill_ids[keep]
+    scan_ids = scan_ids[keep]
+    point_ids = point_ids[keep]
+    if len(hill_ids):
+        # Preserve each caller's exact floating sort key, including duplicate scan ties.
+        if splitting:
+            order = np.argsort(hill_ids + (scan_ids + 1) / (scan_ids.max() + 2))
+        else:
+            order = np.argsort(hill_ids + scan_ids / (scan_ids.max() + 1))
+        hill_ids = hill_ids[order]
+        scan_ids = scan_ids[order]
+        point_ids = point_ids[order]
+    hills['hills_idx_array'] = hill_ids
+    hills['scan_idx_array'] = scan_ids
+    hills['orig_idx_array'] = point_ids
+    return labels[retained], lengths[retained]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef inline double _hill_range_max(const double[::1] values, Py_ssize_t start, Py_ssize_t stop):
+    cdef double largest = values[start]
+    cdef Py_ssize_t i
+    for i in range(start + 1, stop):
+        if values[i] > largest:
+            largest = values[i]
+    return largest
+
+
+@cython.cdivision(True)
+cdef inline double _hill_valley_ratio(double peak, double valley) except *:
+    if valley == 0:
+        # Retain NumPy's floating error behavior for zero-smoothed valleys.
+        return np.float64(peak) / float(valley)
+    return peak / valley
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef list _hill_valley_splits(
+    const double[::1] smoothed, int hill_length, int minimum_length, float valley_factor,
+):
+    cdef Py_ssize_t n = smoothed.shape[0], idx, last_valley, start = 0, end
+    cdef int candidate, following_valley, scan_start = minimum_length - 1
+    cdef int scan_end = hill_length - minimum_length
+    cdef double left_peak, left_ratio, right_ratio, valley
+    cdef float score, best_score = 0
+    cdef list valleys = [], recheck = [], splits = []
+    cdef bint finite = np.isfinite(np.asarray(smoothed)).all()
+    cdef double[::1] right_peaks
+
+    # Use a running maximum on the left and precomputed maxima on the right.
+    # Nonfinite data uses the same first-element comparison order as max().
+    if finite:
+        right_peaks = np.empty(n)
+        right_peaks[n - 1] = smoothed[n - 1]
+        for idx in range(n - 2, scan_start, -1):
+            right_peaks[idx] = max(smoothed[idx], right_peaks[idx + 1])
+        left_peak = _hill_range_max(smoothed, 0, scan_start)
+
+    for idx in range(scan_start, scan_end + 1):
+        if valleys:
+            last_valley = valleys[len(valleys) - 1]
+            if idx >= minimum_length + recheck[len(recheck) - 1]:
+                if finite and start != last_valley:
+                    left_peak = _hill_range_max(smoothed, last_valley, idx)
+                start = last_valley
+
+        if not finite:
+            left_peak = _hill_range_max(smoothed, start, idx)
+        valley = smoothed[idx]
+        left_ratio = _hill_valley_ratio(left_peak, valley)
+        if left_ratio >= valley_factor:
+            right_ratio = _hill_valley_ratio(
+                right_peaks[idx + 1] if finite else _hill_range_max(smoothed, idx + 1, n),
+                valley,
+            )
+            if right_ratio >= valley_factor:
+                score = <float>(left_ratio * right_ratio)
+                candidate = <int>idx + (1 if left_ratio > right_ratio else 0)
+                if minimum_length <= candidate <= scan_end:
+                    if not valleys or candidate >= valleys[len(valleys) - 1] + minimum_length:
+                        valleys.append(candidate)
+                        recheck.append(idx)
+                        best_score = score
+                    elif score > best_score:
+                        last_valley = len(valleys) - 1
+                        valleys[last_valley] = candidate
+                        recheck[last_valley] = idx
+                        best_score = score
+
+        if finite and valley > left_peak:
+            left_peak = valley
+
+    for candidate, following_valley, idx in zip(valleys, valleys[1:] + [hill_length], recheck):
+        end = min(following_valley + 1, n)
+        right_ratio = _hill_valley_ratio(_hill_range_max(smoothed, idx + 1, end), smoothed[idx])
+        if right_ratio >= valley_factor:
+            splits.append(candidate)
+    return splits
+
+
 @cython.cdivision(True)
 @cython.boundscheck(False)
 @cython.wraparound(True)
 def split_peaks(dict hills_dict, list data_for_analyse_tmp, dict args, dict counter_hills_idx, list sorted_idx_child_process, np.ndarray sorted_idx_array_child_process, int nproc, int checked_id):
-
-    cdef float hillValleyFactor, min_val, mult_val
-    cdef int min_length_hill, idx_start, idx_end, cur_new_idx, idx_1, hill_idx, hill_length, c_len, l_idx, idx
-    cdef np.ndarray idx_sort, tmp_scans, tmp_orig_idx, new_index_list, smothed_intensity
-    cdef list tmp_intensity, min_idx_list, recheck_r_r 
-
-    new_index_list = copy(sorted_idx_array_child_process)
-
-    hillValleyFactor = args['hvf']
-    min_length_hill = args['minlh']
-    min_length_hill = int(max(2, min_length_hill))
-
-    idx_start = 0
-    idx_end = 0
-
-    cur_new_idx = checked_id + max(sorted_idx_child_process) + 1
-
+    cdef float valley_factor = args['hvf']
+    cdef int minimum_length = max(2, int(args['minlh']))
+    cdef Py_ssize_t start = 0, end, hill_length, split_index
+    cdef int hill_idx, next_id = checked_id + max(sorted_idx_child_process) + 1
+    cdef np.ndarray scans, point_ids, new_index_list = copy(sorted_idx_array_child_process)
+    cdef list intensities
     for hill_idx in sorted_idx_child_process:
-
         hill_length = counter_hills_idx[hill_idx]
-        idx_end = idx_start + hill_length
-
-
-        if hill_length >= min_length_hill * 2:
-
-
-            tmp_scans = hills_dict['scan_idx_array'][checked_id+idx_start:checked_id+idx_end]
-            tmp_orig_idx = hills_dict['orig_idx_array'][checked_id+idx_start:checked_id+idx_end]
-            tmp_intensity = [data_for_analyse_tmp[scan_val][orig_idx_val] for orig_idx_val, scan_val in zip(tmp_orig_idx, tmp_scans)]
-
-            smothed_intensity = meanfilt(tmp_intensity, 3)
-            c_len = hill_length - min_length_hill
-            idx = min_length_hill - 1
-            min_idx_list = []
-            min_val = 0
-            l_idx = 0
-            recheck_r_r = []
-
-
-            while idx <= c_len:
-
-                if len(min_idx_list) and (idx >= min_idx_list[-1] + min_length_hill - (min_idx_list[-1] - recheck_r_r[-1])):
-                    l_idx = min_idx_list[-1]
-
-                l_r = max(smothed_intensity[l_idx:idx]) / float(smothed_intensity[idx])
-                if l_r >= hillValleyFactor:
-                    r_r = max(smothed_intensity[idx+1:]) / float(smothed_intensity[idx])
-                    if r_r >= hillValleyFactor:
-                        mult_val = l_r * r_r
-                        include_factor = (1 if l_r > r_r else 0)
-                        if (min_length_hill <= idx + include_factor <= c_len):
-                            if not len(min_idx_list) or idx + include_factor >= min_idx_list[-1] + min_length_hill:
-                                min_idx_list.append(idx + include_factor)
-                                recheck_r_r.append(idx)
-                                min_val = mult_val
-                            elif mult_val > min_val:
-                                min_idx_list[-1] = idx + include_factor
-                                recheck_r_r[-1] = idx
-                                min_val = mult_val
-                idx += 1
-            if len(min_idx_list):
-                for min_idx, end_idx, recheck_idx in zip(min_idx_list, min_idx_list[1:] + [hill_length, ], recheck_r_r):
-                    r_r = max(smothed_intensity[recheck_idx+1:end_idx+1]) / float(smothed_intensity[recheck_idx])
-                    if r_r >= hillValleyFactor:
-                        new_index_list[idx_start+min_idx:idx_start+hill_length] = cur_new_idx
-                        cur_new_idx += 1
-
-        idx_start = idx_end
-
+        end = start + hill_length
+        if hill_length >= 2 * minimum_length:
+            scans = hills_dict['scan_idx_array'][checked_id + start:checked_id + end]
+            point_ids = hills_dict['orig_idx_array'][checked_id + start:checked_id + end]
+            intensities = [
+                data_for_analyse_tmp[scan][point] for scan, point in zip(scans, point_ids)
+            ]
+            smoothed = np.ascontiguousarray(meanfilt(intensities, 3), dtype=np.float64)
+            for split_index in _hill_valley_splits(smoothed, hill_length, minimum_length, valley_factor):
+                new_index_list[start + split_index:end] = next_id
+                next_id += 1
+        start = end
     return new_index_list
 
 
@@ -1158,47 +1338,25 @@ def detect_hills(list data_for_analyse_tmp, dict args, float mz_step, float pase
 
 
 @cython.cdivision(True)
-@cython.boundscheck(False)
 @cython.wraparound(True)
 def process_hills(dict hills_dict, list data_for_analyse_tmp, float mz_step, float paseftol, dict args, bint dia=False):
-
-    cdef dict 
     cdef float mz_median, i_sum_tmp, mz_val_tmp, i_val_tmp, im_median
-    cdef list tmp_intensity, tmp_mz_array, tmp_im_array, tmp_scans_list, tmp_scans, tmp_orig_idx
-    cdef set tmp_scans_set
+    cdef list tmp_intensity, tmp_mz_array, tmp_im_array, tmp_scans_list
     cdef tuple tmp_val
-    cdef int min_length_hill, idx_start, idx_end, idx_1, hill_idx, hill_length, mz_median_int, im_median_int
-    cdef np.ndarray tmp_hill_length, idx_minl
+    cdef int min_length_hill = args['diaminlh'] if dia else args['minlh']
+    cdef int mz_median_int, im_median_int
+    cdef Py_ssize_t idx_start = 0, idx_end, idx_1, hill_length, offset, scan, point
+    cdef const np.int64_t[::1] scans, points, lengths
+    cdef list scan_list, mz_by_scan, intensity_by_scan, im_by_scan
+    cdef object mz_value, intensity_value
+    cdef bint use_im = paseftol > 0
 
-
-    counter_hills_idx = Counter(hills_dict['hills_idx_array'])
-    if dia is False:
-        min_length_hill = args['minlh']
-    else:
-        min_length_hill = args['diaminlh']
-
-    hills_dict['orig_idx_array'] = np.array(hills_dict['orig_idx_array'])
-    hills_dict['scan_idx_array'] = np.array(hills_dict['scan_idx_array'])
-    hills_dict['hills_idx_array'] = np.array(hills_dict['hills_idx_array'])
-
-
-    tmp_hill_length = np.array([counter_hills_idx[hill_idx] for hill_idx in hills_dict['hills_idx_array']])
-    idx_minl = tmp_hill_length >= min_length_hill
-    hills_dict['hills_idx_array'] = hills_dict['hills_idx_array'][idx_minl]
-    hills_dict['scan_idx_array'] = hills_dict['scan_idx_array'][idx_minl]
-    hills_dict['orig_idx_array'] = hills_dict['orig_idx_array'][idx_minl]
-
-    if len(hills_dict['hills_idx_array']):
-
-        idx_sort = np.argsort(hills_dict['hills_idx_array'] + (hills_dict['scan_idx_array'] / (hills_dict['scan_idx_array'].max()+1)))
-        hills_dict['hills_idx_array'] = hills_dict['hills_idx_array'][idx_sort]
-        hills_dict['scan_idx_array'] = hills_dict['scan_idx_array'][idx_sort]
-        hills_dict['orig_idx_array'] = hills_dict['orig_idx_array'][idx_sort]
-
-        hills_dict['hills_idx_array_unique'] = sorted(list(set(hills_dict['hills_idx_array'])))
+    labels, hill_lengths = order_hill_points(hills_dict, min_length_hill, splitting=False)
+    if len(labels):
+        hills_dict['hills_idx_array_unique'] = list(labels)
         hills_dict['hills_mz_median'] = []
         hills_dict['hills_mz_median_fast_dict'] = defaultdict(list)
-        if paseftol > 0:
+        if use_im:
             hills_dict['hills_im_median'] = []
             hills_dict['hills_im_median_fast_dict'] = defaultdict(set)
 
@@ -1208,35 +1366,43 @@ def process_hills(dict hills_dict, list data_for_analyse_tmp, float mz_step, flo
         hills_dict['hills_lengths'] = []
         hills_dict['tmp_mz_array'] = []
 
-        hills_dict['scan_idx_array'] = list(hills_dict['scan_idx_array'])
+        scans = np.ascontiguousarray(hills_dict['scan_idx_array'], dtype=np.int64)
+        points = np.ascontiguousarray(hills_dict['orig_idx_array'], dtype=np.int64)
+        lengths = np.ascontiguousarray(hill_lengths, dtype=np.int64)
+        scan_list = list(hills_dict['scan_idx_array'])
+        hills_dict['scan_idx_array'] = scan_list
         hills_dict['orig_idx_array'] = list(hills_dict['orig_idx_array'])
         hills_dict['hills_idx_array'] = list(hills_dict['hills_idx_array'])
+        mz_by_scan = [spectrum['m/z array'] for spectrum in data_for_analyse_tmp]
+        intensity_by_scan = [spectrum['intensity array'] for spectrum in data_for_analyse_tmp]
+        if use_im:
+            im_by_scan = [spectrum['mean inverse reduced ion mobility array'] for spectrum in data_for_analyse_tmp]
 
-        idx_start = 0
-        idx_end = 0
-
-
-        for idx_1, hill_idx in enumerate(hills_dict['hills_idx_array_unique']):
-
-            hill_length = counter_hills_idx[hill_idx]
+        for idx_1 in range(lengths.shape[0]):
+            hill_length = lengths[idx_1]
             idx_end = idx_start + hill_length
-
-            tmp_scans = hills_dict['scan_idx_array'][idx_start:idx_end]
-            tmp_orig_idx = hills_dict['orig_idx_array'][idx_start:idx_end]
-
-            tmp_intensity = [data_for_analyse_tmp[scan_val]['intensity array'][orig_idx_val] for orig_idx_val, scan_val in zip(tmp_orig_idx, tmp_scans)]
-            tmp_mz_array = [data_for_analyse_tmp[scan_val]['m/z array'][orig_idx_val] for orig_idx_val, scan_val in zip(tmp_orig_idx, tmp_scans)]
+            tmp_scans_list = scan_list[idx_start:idx_end]
+            tmp_intensity = []
+            tmp_mz_array = []
+            tmp_im_array = []
             mz_median = 0
             i_sum_tmp = 0
-            for mz_val_tmp, i_val_tmp in zip(tmp_mz_array, tmp_intensity):
+            for offset in range(idx_start, idx_end):
+                scan = scans[offset]
+                point = points[offset]
+                mz_value = mz_by_scan[scan][point]
+                intensity_value = intensity_by_scan[scan][point]
+                tmp_mz_array.append(mz_value)
+                tmp_intensity.append(intensity_value)
+                mz_val_tmp = mz_value
+                i_val_tmp = intensity_value
                 mz_median += mz_val_tmp * i_val_tmp
                 i_sum_tmp += i_val_tmp
+                if use_im:
+                    tmp_im_array.append(im_by_scan[scan][point])
             mz_median = mz_median / i_sum_tmp
-            if paseftol > 0:
-                tmp_im_array = [data_for_analyse_tmp[scan_val]['mean inverse reduced ion mobility array'][orig_idx_val] for orig_idx_val, scan_val in zip(tmp_orig_idx, tmp_scans)]
+            if use_im:
                 im_median = np.average(tmp_im_array, weights=tmp_intensity)
-            tmp_scans_list = tmp_scans
-            tmp_scans_set = set(tmp_scans)
 
             idx_start = idx_end
 
@@ -1248,7 +1414,7 @@ def process_hills(dict hills_dict, list data_for_analyse_tmp, float mz_step, flo
             hills_dict['hills_mz_median_fast_dict'][mz_median_int].append(tmp_val)
             hills_dict['hills_mz_median_fast_dict'][mz_median_int+1].append(tmp_val)
 
-            if paseftol > 0:
+            if use_im:
                 hills_dict['hills_im_median'].append(im_median)
 
                 im_median_int = int(im_median/paseftol)
@@ -1258,7 +1424,7 @@ def process_hills(dict hills_dict, list data_for_analyse_tmp, float mz_step, flo
 
 
             hills_dict['hills_intensity_array'].append(tmp_intensity)
-            hills_dict['hills_scan_sets'].append(tmp_scans_set)
+            hills_dict['hills_scan_sets'].append(set(tmp_scans_list))
             hills_dict['hills_scan_lists'].append(tmp_scans_list)
             hills_dict['hills_lengths'].append(hill_length)
             hills_dict['tmp_mz_array'].append(tmp_mz_array)

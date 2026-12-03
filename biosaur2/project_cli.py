@@ -133,6 +133,10 @@ README.md and examples/hybrid_project_manifest.tsv.
         )
         parser.add_argument("--workers", type=int, default=4, help="target busy CPU cores; Project manager may use bounded soft overcommit across runs")
         parser.add_argument(
+            "--pasef-float64", action="store_true", default=argparse.SUPPRESS,
+            help="enable fast float64 accumulation during per-run PASEF centroiding",
+        )
+        parser.add_argument(
             "--max-memory",
             type=_positive_integer,
             default=max(1, physical_memory_bytes() // (1024 ** 3)),

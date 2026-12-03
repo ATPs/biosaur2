@@ -52,72 +52,62 @@ def final_feature_key(candidate, hills_dict, rt_dict, data_start_id):
 def select_nonconflicting_isotope_candidates(
     ready, hills_dict, rt_dict, data_start_id, rejected_sink=None
 ):
-    max_l = len(ready)
-    cur_l = 0
     ready_final = []
     ready_set = set()
     original_by_candidate = {}
     if not ready:
         logger.info('No isotope clusters remained after smart mass accuracy filtering.')
-    else:
-        ready = sorted(ready, key=lambda candidate: candidate_conflict_key(candidate, hills_dict))
-        cur_isotopes = ready[0]['nIsotopes']
-        while cur_l < max_l:
-            pep_feature = ready[cur_l]
-            n_iso = pep_feature['nIsotopes']
-            if n_iso < cur_isotopes:
-                ready = sorted(ready, key=lambda candidate: candidate_conflict_key(candidate, hills_dict))
-                cur_isotopes = n_iso
-                cur_l = 0
-                pep_feature = ready[cur_l]
-            if pep_feature['monoisotope hill idx'] not in ready_set:
-                if not any(cand['isotope_hill_idx'] in ready_set for cand in pep_feature['isotopes']):
-                    ready_final.append(pep_feature)
-                    original_by_candidate.pop(id(pep_feature), None)
-                    ready_set.add(pep_feature['monoisotope hill idx'])
-                    for cand in pep_feature['isotopes']:
-                        ready_set.add(cand['isotope_hill_idx'])
-                    del ready[cur_l]
-                    max_l -= 1
-                    cur_l -= 1
-                else:
-                    remaining = []
-                    for cand in pep_feature['isotopes']:
-                        if cand['isotope_hill_idx'] not in ready_set:
-                            remaining.append(cand)
-                        else:
-                            break
-                    if remaining:
-                        if rejected_sink is not None:
-                            remember_reject_snapshot(original_by_candidate, pep_feature)
-                        all_theoretical, all_experimental = pep_feature['intensity_array_for_cos_corr']
-                        all_theoretical = all_theoretical[:len(remaining) + 1]
-                        all_experimental = all_experimental[:len(remaining) + 1]
-                        cos_corr, _passed = checking_cos_correlation_for_carbon(
-                            all_theoretical, all_experimental, 0.6
-                        )
-                        if cos_corr:
-                            ready[cur_l]['cos_cor_isotopes'] = cos_corr
-                            ready[cur_l]['isotopes'] = remaining
-                            ready[cur_l]['nIsotopes'] = len(remaining) + 1
-                            ready[cur_l]['intensity_array_for_cos_corr'] = [all_theoretical, all_experimental]
-                            cur_l -= 1
-                        else:
-                            append_rejected_candidate(rejected_sink, original_by_candidate, pep_feature)
-                            del ready[cur_l]
-                            max_l -= 1
-                            cur_l -= 1
-                    else:
-                        append_rejected_candidate(rejected_sink, original_by_candidate, pep_feature)
-                        del ready[cur_l]
-                        max_l -= 1
-                        cur_l -= 1
-            else:
-                append_rejected_candidate(rejected_sink, original_by_candidate, pep_feature)
-                del ready[cur_l]
-                max_l -= 1
-                cur_l -= 1
-            cur_l += 1
+
+    def conflict_key(candidate):
+        return candidate_conflict_key(candidate, hills_dict)
+
+    pending = sorted(ready, key=conflict_key)
+    cur_isotopes = pending[0]['nIsotopes'] if pending else 0
+    head = 0
+    while head < len(pending):
+        candidate = pending[head]
+        if candidate['nIsotopes'] < cur_isotopes:
+            cur_isotopes = candidate['nIsotopes']
+            pending = sorted(pending[head:], key=conflict_key)
+            head = 0
+            candidate = pending[head]
+
+        mono_hill = candidate['monoisotope hill idx']
+        if mono_hill not in ready_set:
+            isotopes = candidate['isotopes']
+            if not any(isotope['isotope_hill_idx'] in ready_set for isotope in isotopes):
+                ready_final.append(candidate)
+                original_by_candidate.pop(id(candidate), None)
+                ready_set.add(mono_hill)
+                ready_set.update(isotope['isotope_hill_idx'] for isotope in isotopes)
+                head += 1
+                continue
+
+            remaining = []
+            for isotope in isotopes:
+                if isotope['isotope_hill_idx'] in ready_set:
+                    break
+                remaining.append(isotope)
+            if remaining:
+                if rejected_sink is not None:
+                    remember_reject_snapshot(original_by_candidate, candidate)
+                theoretical, experimental = candidate['intensity_array_for_cos_corr']
+                isotope_count = len(remaining) + 1
+                theoretical = theoretical[:isotope_count]
+                experimental = experimental[:isotope_count]
+                cosine, _passed = checking_cos_correlation_for_carbon(
+                    theoretical, experimental, 0.6
+                )
+                if cosine:
+                    candidate['cos_cor_isotopes'] = cosine
+                    candidate['isotopes'] = remaining
+                    candidate['nIsotopes'] = isotope_count
+                    candidate['intensity_array_for_cos_corr'] = [theoretical, experimental]
+                    # Re-rank the shortened envelope with the remaining candidates.
+                    continue
+
+        append_rejected_candidate(rejected_sink, original_by_candidate, candidate)
+        head += 1
     ready_final.sort(key=lambda candidate: final_feature_key(candidate, hills_dict, rt_dict, data_start_id))
     logger.info('Number of detected isotope clusters: %d', len(ready_final))
     return ready_set, ready_final

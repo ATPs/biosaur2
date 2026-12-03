@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import logging
 from pathlib import Path
 import shutil
@@ -11,7 +10,7 @@ import time
 
 import numpy as np
 
-from .cutils import split_peaks
+from .cutils import order_hill_points, split_peaks
 from .parallel import balanced_ranges, run_process_tasks
 
 logger = logging.getLogger(__name__)
@@ -51,53 +50,47 @@ def _remap_worker_ids(values, next_id):
 
 def split_peaks_multi(hills_dict, data_for_analyse_tmp, args):
     started = time.monotonic()
-    min_length_hill = args['minlh']
-    hills_dict['orig_idx_array'] = np.asarray(hills_dict['orig_idx_array'])
-    hills_dict['scan_idx_array'] = np.asarray(hills_dict['scan_idx_array'])
-    hills_dict['hills_idx_array'] = np.asarray(hills_dict['hills_idx_array'])
-
-    counts = dict(Counter(hills_dict['hills_idx_array']))
-    lengths = np.asarray([counts[hill_id] for hill_id in hills_dict['hills_idx_array']])
-    keep = lengths >= min_length_hill
-    for key in ('hills_idx_array', 'scan_idx_array', 'orig_idx_array'):
-        hills_dict[key] = hills_dict[key][keep]
-    if not len(hills_dict['orig_idx_array']):
+    labels, lengths = order_hill_points(hills_dict, args['minlh'], splitting=True)
+    if not len(labels):
         hills_dict['hills_idx_array_unique'] = []
         return hills_dict
 
-    sort_index = np.argsort(
-        hills_dict['hills_idx_array']
-        + ((hills_dict['scan_idx_array'] + 1)
-           / (hills_dict['scan_idx_array'].max() + 2))
-    )
-    for key in ('hills_idx_array', 'scan_idx_array', 'orig_idx_array'):
-        hills_dict[key] = hills_dict[key][sort_index]
-    hills_dict['hills_idx_array_unique'] = sorted(set(hills_dict['hills_idx_array']))
+    hill_ids = labels.tolist()
+    counts = dict(zip(hill_ids, lengths.tolist()))
+    hill_index_array = hills_dict['hills_idx_array']
     intensities = [spectrum['intensity array'] for spectrum in data_for_analyse_tmp]
 
     requested_workers = int(args['nprocs'])
-    total_hills = len(hills_dict['hills_idx_array_unique'])
+    total_hills = len(hill_ids)
     if total_hills <= 1000 * requested_workers:
         requested_workers = 1
     ranges = balanced_ranges(total_hills, requested_workers)
     preparation_seconds = time.monotonic() - started
+    hills_dict.pop('hills_idx_array_unique', None)
+    if len(ranges) == 1:
+        values = split_peaks(
+            hills_dict, intensities, args, counts, hill_ids, hill_index_array, 0, 0,
+        )
+        mapped, _ = _remap_worker_ids(values, 1)
+        hills_dict['hills_idx_array'] = mapped.tolist()
+        logger.debug(
+            'Split-peaks timing: hills=%d workers=1 preparation_sec=%.3f worker_sec=%.3f',
+            total_hills, preparation_seconds, time.monotonic() - started - preparation_seconds,
+        )
+        return hills_dict
+
     artifact_dir = _split_artifact_directory(args)
     try:
         tasks = []
-        hill_index_array = hills_dict['hills_idx_array']
+        offsets = np.r_[0, np.cumsum(lengths)]
         for worker_id, (start, end) in enumerate(ranges):
-            hill_ids = list(hills_dict['hills_idx_array_unique'][start:end])
-            point_start = int(np.searchsorted(hill_index_array, hill_ids[0]))
-            point_end = int(np.searchsorted(hill_index_array, hill_ids[-1], side='right'))
+            point_start, point_end = int(offsets[start]), int(offsets[end])
             tasks.append((
-                hills_dict, intensities, args, counts, hill_ids,
+                hills_dict, intensities, args, counts, hill_ids[start:end],
                 hill_index_array[point_start:point_end], worker_id, point_start,
                 str(artifact_dir),
             ))
-        if len(tasks) == 1:
-            artifacts = [_split_peaks_artifact_task(*tasks[0])]
-        else:
-            artifacts = list(run_process_tasks(_split_peaks_artifact_task, tasks))
+        artifacts = list(run_process_tasks(_split_peaks_artifact_task, tasks))
         worker_seconds = time.monotonic() - started - preparation_seconds
         merge_started = time.monotonic()
         remapped = []
@@ -117,5 +110,4 @@ def split_peaks_multi(hills_dict, data_for_analyse_tmp, args):
         )
     finally:
         shutil.rmtree(artifact_dir, ignore_errors=True)
-    del hills_dict['hills_idx_array_unique']
     return hills_dict

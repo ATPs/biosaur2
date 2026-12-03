@@ -1,8 +1,14 @@
 import copy
 
 import numpy as np
+import pytest
 
-from biosaur2.cutils import detect_hills, get_and_calc_apex_intensity_and_scan
+from biosaur2.cutils import (
+    centroid_pasef_scan,
+    centroid_pasef_scan_fast,
+    detect_hills,
+    get_and_calc_apex_intensity_and_scan,
+)
 
 
 def _spectrum(mz, intensity):
@@ -53,3 +59,36 @@ def test_apex_is_initialized_for_an_all_negative_hill():
     _, intensity, scan = get_and_calc_apex_intensity_and_scan(hills, 0)
     assert intensity == -1.0
     assert scan == 5
+
+
+@pytest.mark.parametrize("mz_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("mobility_dtype", [np.float32, np.float64])
+def test_pasef_centroid_preserves_seed_bins_for_mixed_precision(mz_dtype, mobility_dtype):
+    spectrum = {
+        "m/z array": np.array([512, 512.001953125, 512.0048828125, 512.0087890625], dtype=mz_dtype),
+        "intensity array": np.array([2, 4, 8, 16], dtype=np.float32),
+        "mean inverse reduced ion mobility array": np.array([1, 1.015625, 1.03125, 1.046875], dtype=mobility_dtype),
+    }
+    args = (spectrum, 0.00390625, 8.0, 0.05, 0.0, 1)
+    reference = centroid_pasef_scan(*args)
+    result = centroid_pasef_scan_fast(*args)
+
+    np.testing.assert_array_equal(result[1], [14, 16])
+    np.testing.assert_allclose(result, reference, rtol=1e-7, atol=0)
+
+
+def test_pasef_centroid_accumulates_float32_intensities_before_rounding():
+    spectrum = _spectrum([500] * 3, [2**24, 1, 1])
+    spectrum["intensity array"] = spectrum["intensity array"].astype(np.float32)
+    spectrum["mean inverse reduced ion mobility array"][:] = 1.0
+    exact_total = 2**24 + 2
+    _, intensity, _ = centroid_pasef_scan_fast(spectrum, 0.004, 8, 0.05, exact_total, 3)
+    np.testing.assert_array_equal(intensity, [exact_total])
+    _, intensity, _ = centroid_pasef_scan_fast(spectrum, 0.004, 8, 0.05, exact_total + 2, 3)
+    assert intensity.size == 0
+
+
+def test_pasef_centroid_uses_legacy_for_zero_weight_cluster():
+    spectrum = _spectrum([500, 500], [0, 0])
+    spectrum["mean inverse reduced ion mobility array"][:] = 1.0
+    assert centroid_pasef_scan_fast(spectrum, 0.004, 8, 0.05, 0, 1) is None

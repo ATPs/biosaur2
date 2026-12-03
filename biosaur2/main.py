@@ -578,22 +578,17 @@ def _filter_one_isotope_candidate(pep_feature, isotopes_mass_error_map):
 def _filter_isotope_candidates_in_place(
     ready, isotopes_mass_error_map, rejected_sink=None
 ):
-    """Preserve legacy in-place filtering and reject ordering."""
+    """Compact the candidate list in place and preserve reject order."""
 
-    max_l = len(ready)
-    cur_l = 0
-    while cur_l < max_l:
-        pep_feature = ready[cur_l]
-        accepted = _filter_one_isotope_candidate(
-            pep_feature, isotopes_mass_error_map
-        )
-        if not accepted:
-            if rejected_sink is not None:
-                rejected_sink.append(pep_feature)
-            del ready[cur_l]
-            max_l -= 1
-            cur_l -= 1
-        cur_l += 1
+    write_index = 0
+    for candidate in ready:
+        if _filter_one_isotope_candidate(candidate, isotopes_mass_error_map):
+            ready[write_index] = candidate
+            write_index += 1
+        elif rejected_sink is not None:
+            rejected_sink.append(candidate)
+    del ready[write_index:]
+
 
 def _capture_direct_competitors(
     ready, hills_dict, RT_dict, data_for_analyse_tmp, args, direct_assays,
@@ -1001,11 +996,6 @@ def _process_mzml_faims_contexts(
         if len(faims_groups) > 1:
             logger.info('Spectra analysis for CV = %s', faims_val)
 
-        RT_dict = {
-            local_index: spectrum['rt_sec']
-            for local_index, spectrum in enumerate(data_for_analyse_tmp)
-        }
-
         hill_mass_accuracy = args['htol']
         max_mz_value = 0
         for z in data_for_analyse_tmp:
@@ -1036,6 +1026,10 @@ def _process_mzml_faims_contexts(
         else:
             args['paseftol'] = 0
 
+        RT_dict = {
+            local_index: spectrum['rt_sec']
+            for local_index, spectrum in enumerate(data_for_analyse_tmp)
+        }
         paseftol = args['paseftol']
 
         if args['use_hill_calib']:

@@ -224,6 +224,32 @@ def test_greedy_conflict_reject_is_retained_even_when_it_shares_an_isotope():
     assert rejected == [loser]
 
 
+def test_truncated_candidate_is_resorted_and_its_original_is_retained_on_reject():
+    winner = _candidate(0, 10, 2, 12, 1.0)
+    shortened = _candidate(1, 11, 3, 13, 0.9)
+    for candidate, second_index, second_hill in ((winner, 5, 15), (shortened, 2, 12)):
+        candidate["isotopes"].append({
+            "isotope_idx": second_index,
+            "isotope_hill_idx": second_hill,
+            "isotope_number": 2,
+            "mass_diff_ppm": 0.0,
+        })
+        candidate["nIsotopes"] = 3
+        candidate["intensity_array_for_cos_corr"] = [[1.0, 0.4, 0.2], [1.0, 0.15, 0.2]]
+    original = copy.deepcopy(shortened)
+    competitor = _candidate(1, 11, 4, 14, 1.0)
+    rejected = []
+
+    used, selected = main._select_nonconflicting_isotope_candidates(
+        [shortened, competitor, winner], _hills(), False, 0, rejected
+    )
+
+    assert selected == [winner, competitor]
+    assert used == {10, 11, 12, 14, 15}
+    assert shortened["nIsotopes"] == 2
+    assert rejected == [original]
+
+
 @pytest.mark.parametrize(
     ("feature_mode", "external_id", "collects"),
     [("legacy", True, False), ("hybrid", False, False), ("hybrid", True, True)],

@@ -26,6 +26,7 @@ UPSTREAM_ARGUMENTS = (
     "minmz",
     "maxmz",
     "pasefmini",
+    "pasef_float64",
     "htol",
     "itol",
     "ignore_iso_calib",

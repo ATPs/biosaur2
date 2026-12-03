@@ -50,6 +50,11 @@ evidence or duplicating shared MS1 intensity.
 | `legacy` | default | Ordinary Biosaur2 hill construction, isotope-envelope detection and legacy feature output. |
 | `hybrid` | `--feature-mode hybrid` or project `--mode hybrid` | Enables q-filtered direct assays, generic MS2 hypotheses, residual allocation, local recovery, target/decoy confidence, explicit quantification and exhaustive MS2 audit. |
 
+Legacy mzML ingestion accepts optional inclusive RT bounds in canonical
+seconds. The window determines which scans enter hill detection and which
+events appear in the optional diagnostics. Source scan and precursor indices
+retain their positions in the original file.
+
 Hybrid mode is deliberately opt-in. `--relaxed-ms2-feature` is a second,
 independent opt-in switch and defaults to false. Disabling hybrid keeps the
 legacy strict workflow unchanged.
@@ -70,6 +75,19 @@ useful candidate-building structures, but they are not indivisible scientific
 ownership units. The strict detector may split hills at chromatographic
 valleys; hybrid local refinement may merge, extend, relink or segment evidence
 on a common scan/RT grid.
+
+Hill preprocessing groups aligned hill, scan and point indices in arrays.
+Valley detection uses running maxima over the existing smoothed intensities,
+and aggregation gathers each hill's points together in scan order. When
+splitting uses multiple workers, their results are remapped in input-hill
+order before deterministic IDs are assigned.
+
+PASEF centroiding uses the m/z and mobility bins and tolerances to group
+nearby points within each scan. With `--pasef-float64`, the native kernel
+accumulates intensities and weighted coordinates in float64 before rounding
+the centroids to the existing float32 precision. The mode forms part of the
+strict-stage cache signature. Hill detection uses the retention times of the
+scans that retain points after preprocessing.
 
 ### Strict candidates and features
 

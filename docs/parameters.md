@@ -11,11 +11,24 @@ scientific tolerance changes on representative data.
 | `--feature-mode` | `legacy` | `legacy` is strict untargeted detection; `hybrid` adds DDA evidence, local recovery and named quantification. |
 | `--format` | legacy: `tsv`; hybrid: `parquet` | One format for features and every explicitly requested diagnostic table. `duckdb` stores all tables for one input in one database. |
 | `-o` | beside input | Output file/prefix for one input; output directory for several inputs. |
+| `--rt-min-sec`, `--rt-max-sec` | unbounded | Inclusive retention-time bounds in seconds for legacy mzML feature detection. Either bound can be supplied alone. |
 | `--workers` | 4 | Total CPU budget shared dynamically across input files and their per-run work. |
 | `--log-level` | `info` | Console verbosity: `quiet` keeps errors only; `warning`, `info`, and `debug` add progressively more detail. Every log line includes a time. Debug records stage start/completion and `runtime_sec`. Project runs stream child-process logs live; those lines identify the run and process. |
 | `--cache-dir` | `.biosaur2_cache` | Root for raw, strict-stage, candidate and project caches. |
 | `--keep-cache` | false | Retain compatible caches; otherwise the job's cache namespace is cleaned at completion. |
 | `--overwrite` | false | Atomically replace existing complete outputs. |
+
+For example, `biosaur2 input.mzML.gz --rt-min-sec 600 --rt-max-sec 900`
+detects features from the 10- to 15-minute interval. The bounds apply before
+hill construction and to `--write-ms1` and `--write-ms2` diagnostic exports.
+MS2 events without an RT are omitted when slicing. Scan identifiers and
+precursor MS1 indices refer to the original file, including precursors just
+outside the interval.
+
+`--pasef-float64` enables fast float64 accumulation of intensities and weighted
+coordinates for PASEF centroiding. Use it with an mzML run or with
+`biosaur2 project run`. It defaults to off. Small centroid rounding changes
+can affect which hills and isotope features the detector selects.
 
 ## PSM and Hybrid evidence
 

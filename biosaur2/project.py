@@ -273,6 +273,8 @@ def _command_for_run(run, paths, options):
     ]
     if options["overwrite"]:
         command.append("--overwrite")
+    if options.get("pasef_float64"):
+        command.append("--pasef-float64")
     write_ms1 = options.get("write_ms1")
     if write_ms1 is None:
         write_ms1 = options.get("mode", "legacy") == "hybrid"

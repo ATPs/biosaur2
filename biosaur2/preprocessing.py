@@ -10,7 +10,7 @@ import shutil
 
 import numpy as np
 
-from .cutils import centroid_pasef_scan
+from .cutils import centroid_pasef_scan, centroid_pasef_scan_fast
 from .output import input_stem
 from .schema import (
     MS2_MISSING_CHARGE,
@@ -43,11 +43,12 @@ def centroid_pasef_data(data, args, mz_step):
     """Collapse nearby PASEF points within each spectrum."""
     ion_mobility_accuracy = args["paseftol"]
     hill_mz_accuracy = args["htol"]
+    use_float64 = args.get("pasef_float64", False)
     for spectrum_index, spectrum in enumerate(data):
         logger.debug("PASEF scans analysis: %d/%d", spectrum_index + 1, len(data))
         if "ignore_ion_mobility" in spectrum:
             continue
-        mz, intensity, mobility = centroid_pasef_scan(
+        centroid_args = (
             spectrum,
             mz_step,
             hill_mz_accuracy,
@@ -55,6 +56,10 @@ def centroid_pasef_data(data, args, mz_step):
             args["pasefmini"],
             args["pasefminlh"],
         )
+        result = centroid_pasef_scan_fast(*centroid_args) if use_float64 else None
+        if result is None:
+            result = centroid_pasef_scan(*centroid_args)
+        mz, intensity, mobility = result
         spectrum["m/z array"] = np.asarray(mz)
         spectrum["intensity array"] = np.asarray(intensity)
         spectrum["mean inverse reduced ion mobility array"] = np.asarray(mobility)
@@ -357,6 +362,11 @@ def ingest_mzml(args):
     ms1_by_native_id = {}
     ms1_scan_ids = set()
     ms1_metadata = {}
+    rt_min = args.get("rt_min_sec")
+    rt_max = args.get("rt_max_sec")
+    rt_bounded = rt_min is not None or rt_max is not None
+    rt_min = -math.inf if rt_min is None else rt_min
+    rt_max = math.inf if rt_max is None else rt_max
     raw_builder = (
         RawMS1StoreBuilder()
         if args.get("feature_mode") == "hybrid" or args.get("_collect_raw_ms1")
@@ -379,6 +389,7 @@ def ingest_mzml(args):
         if ms_level != 1:
             continue
 
+        # Record source positions before filtering so MS2 precursor links stay stable.
         fallback_index = source_count
         source_count += 1
         preceding_ms1 = fallback_index
@@ -389,13 +400,10 @@ def ingest_mzml(args):
         rt_sec = retention_time_seconds(
             scan_info["scan start time"], args.get("input_rt_unit", "seconds")
         )
+        in_rt_window = not rt_bounded or rt_min <= rt_sec <= rt_max
+        if not in_rt_window and raw_builder is None:
+            continue
         scan_number = _extract_ms1_scan_id(spectrum, fallback_index)
-        if collect_ms1 and scan_number in ms1_scan_ids:
-            raise ValueError(
-                "Duplicate canonical MS1 scan_id %d" % scan_number
-            )
-        if collect_ms1:
-            ms1_scan_ids.add(scan_number)
         spectrum_faims = faims_value(spectrum)
         if raw_builder is not None:
             raw_builder.append(
@@ -406,12 +414,19 @@ def ingest_mzml(args):
                 rt_sec=rt_sec,
                 faims_cv=spectrum_faims,
             )
+        if not in_rt_window:
+            continue
         if collect_ms2:
             ms1_metadata[fallback_index] = {
                 "rt_sec": rt_sec,
                 "faims_cv": spectrum_faims,
             }
         if collect_ms1:
+            if scan_number in ms1_scan_ids:
+                raise ValueError(
+                    "Duplicate canonical MS1 scan_id %d" % scan_number
+                )
+            ms1_scan_ids.add(scan_number)
             ms1_rows.append(
                 {
                     "scan_index": fallback_index,
@@ -463,6 +478,11 @@ def ingest_mzml(args):
 
     if collect_ms2:
         _resolve_ms2_precursors(ms2_rows, ms1_by_native_id)
+        if rt_bounded:
+            ms2_rows = [
+                row for row in ms2_rows
+                if row["rt_sec"] is not None and rt_min <= row["rt_sec"] <= rt_max
+            ]
     logger.info("Number of MS1 scans: %d", len(data))
     logger.info("Number of skipped MS1 scans: %d", skipped)
     if source_count == 0 or not data:

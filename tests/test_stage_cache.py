@@ -212,6 +212,12 @@ def test_stage_signature_excludes_downstream_and_scheduling_options():
     )
 
 
+def test_stage_signature_tracks_pasef_float64():
+    assert strict_stage_argument_signature(_args()) != strict_stage_argument_signature(
+        _args(pasef_float64=True)
+    )
+
+
 def test_implementation_signature_supports_installed_compiled_extension(tmp_path):
     package = tmp_path / "biosaur2"
     package.mkdir()

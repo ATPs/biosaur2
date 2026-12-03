@@ -324,6 +324,7 @@ def test_project_hybrid_command_propagates_rt_tolerance(tmp_path):
         "relaxed_ms2_feature": True,
         "ms2_rt_tolerance_sec": 90.0,
         "psm_run_column": "idn",
+        "pasef_float64": True,
     }
     command = _command_for_run(run, paths, options)
     position = command.index("--ms2-rt-tolerance-sec")
@@ -331,6 +332,7 @@ def test_project_hybrid_command_propagates_rt_tolerance(tmp_path):
     position = command.index("--max-charge")
     assert command[position + 1] == "8"
     assert "--relaxed-ms2-feature" in command
+    assert "--pasef-float64" in command
     assert "--write-mono-hills" in command
     assert "--write-quant-details" in command
     assert "--write-ms1" in command
@@ -361,6 +363,7 @@ def test_project_hybrid_command_propagates_disabled_ms1(tmp_path):
         },
     )
     assert "--no-write-ms1" in command
+    assert "--pasef-float64" not in command
 
 
 def test_project_run_paths_include_ms1_only_when_enabled(tmp_path):
