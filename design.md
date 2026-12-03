@@ -569,6 +569,12 @@ manager retains at least the greater of 8 GiB, 5% physical memory, and
 breach terminates newest work, requeues it, and reports `MemoryLimitExceeded`
 after the third preemption. The explicit
 `detailed` resource mode retains complete Project PSS accounting.
+When a host poll indicates pressure in detailed mode, the manager refreshes
+owned-tree PSS before preempting; it refreshes again after terminating workers
+so subsequent admission and recovery do not reuse their memory. Recovery must
+restore both the Project budget and host reserve. Preempted work waits through
+the native recovery cooldown before readmission in either resource mode.
+Exited workers stay eligible to report their queued results during recovery.
 Declared allocations remain capped at 1.5 times the target and at three times the
 host's logical CPU count, including the existing preemptible eight-worker and
 one-worker overcommit tiers. Local work uses this manager while feature-MBR

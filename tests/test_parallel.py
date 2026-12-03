@@ -1,3 +1,4 @@
+import multiprocessing
 import os
 import time
 
@@ -40,6 +41,12 @@ def _failed_status(value):
 def _slow_resource_task(value, _allocated_workers):
     time.sleep(0.35)
     return {"value": value, "peak_rss_kib": 1024}
+
+
+def _finish_when_sampled(gate, _allocated_workers):
+    if not gate.wait(timeout=10):
+        raise TimeoutError("scheduler did not sample the worker")
+    return "completed"
 
 
 def _exit_without_result(_value, _allocated_workers):
@@ -193,6 +200,91 @@ class _CpuTimedFastSampler(_ObservedRssFastSampler):
         return self._sample(
             "light", pids, root_cpu_seconds=dict(self.root_cpu_seconds)
         )
+
+
+class _DetailedPressureSampler:
+    """Model detailed PSS samples and host-only samples between heartbeats."""
+
+    def __init__(
+        self,
+        per_task_pss_gib,
+        *,
+        low_host_memory=False,
+        stale_recovery_sample=False,
+        clock_offset=None,
+    ):
+        self.per_task_pss_gib = per_task_pss_gib
+        self.low_host_memory = low_host_memory
+        self.stale_recovery_sample = stale_recovery_sample
+        self.clock_offset = clock_offset
+        self.pressure_observed = False
+        self.preempted = False
+        self.clock_advanced = False
+        self.stale_recovery_returned = False
+        self.initial_pids = set()
+        self.last_pressure_sample = None
+        self.detailed_samples = []
+
+    def _available_bytes(self, active_count):
+        if not self.low_host_memory:
+            return 512 * GIB
+        if not self.pressure_observed:
+            return 512 * GIB
+        if self.preempted:
+            return (35 if active_count else 50) * GIB
+        return 20 * GIB
+
+    def sample_host(self):
+        """Return host headroom without process-tree PSS."""
+        return ResourceSample(
+            process_cpu_cores=0.0,
+            host_busy_cores=0.0,
+            process_pss_bytes=0,
+            mem_available_bytes=self._available_bytes(2 if not self.preempted else 1),
+            physical_memory_bytes=512 * GIB,
+            cpu_count=80,
+            sample_kind="host",
+        )
+
+    def sample(self, pids):
+        """Return current owned-tree PSS and record which roots were sampled."""
+        pids = tuple(pids)
+        self.detailed_samples.append(pids)
+        active_count = len(pids)
+        if active_count >= 2:
+            self.pressure_observed = True
+            if not self.initial_pids:
+                self.initial_pids = set(pids)
+        root_pss = {
+            pid: (self.per_task_pss_gib if pid in self.initial_pids else 10) * GIB
+            for pid in pids
+        }
+        total_pss = sum(root_pss.values())
+        sample = ResourceSample(
+            process_cpu_cores=0.0,
+            host_busy_cores=0.0,
+            process_pss_bytes=total_pss,
+            mem_available_bytes=self._available_bytes(active_count),
+            physical_memory_bytes=512 * GIB,
+            cpu_count=80,
+            root_pss_bytes=root_pss,
+            sample_kind="detailed",
+        )
+        if active_count >= 2:
+            self.last_pressure_sample = sample
+        if self.preempted and active_count == 1 and not self.clock_advanced:
+            # A fake monotonic advance lets retry-cooldown tests finish promptly.
+            self.clock_offset[0] += 61.0
+            self.clock_advanced = True
+        if (
+            self.stale_recovery_sample
+            and self.preempted
+            and active_count == 1
+            and not self.stale_recovery_returned
+        ):
+            self.stale_recovery_returned = True
+            return self.last_pressure_sample
+        return sample
 
 
 @pytest.mark.parametrize(
@@ -400,6 +492,99 @@ def test_adaptive_scheduler_preempts_and_requeues_memory_pressure():
     assert started == [0, 0]
     assert summary["memory_preemption_count"] == 1
     assert summary["memory_requeue_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("per_task_pss_gib", "low_host_memory", "stale_recovery_sample"),
+    [(35, False, False), (15, True, False), (35, False, True)],
+    ids=[
+        "refresh-stale-pss",
+        "restore-host-reserve",
+        "refresh-stale-host-poll",
+    ],
+)
+def test_detailed_scheduler_preempts_only_for_current_memory_pressure(
+    monkeypatch, per_task_pss_gib, low_host_memory, stale_recovery_sample
+):
+    """Refresh stale PSS and honor host reserve before killing extra workers."""
+    clock_offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(
+        "biosaur2.parallel.time.monotonic",
+        lambda: real_monotonic() + clock_offset[0],
+    )
+    sampler = _DetailedPressureSampler(
+        per_task_pss_gib,
+        low_host_memory=low_host_memory,
+        stale_recovery_sample=stale_recovery_sample,
+        clock_offset=clock_offset,
+    )
+    preempted = []
+
+    def record_preemption(_worker_id, _args, _allocation, count):
+        preempted.append(count)
+        sampler.preempted = True
+
+    results, started, summary = run_adaptive_process_tasks(
+        _slow_resource_task,
+        ((value,) for value in range(2)),
+        target_workers=8,
+        max_memory_bytes=64 * GIB,
+        resource_sampler=sampler,
+        resource_mode="detailed",
+        on_preempt=record_preemption,
+        poll_seconds=0.01,
+        host_poll_seconds=0.01,
+        heartbeat_seconds=0.05,
+    )
+
+    assert set(results) == {0, 1}
+    assert all(not isinstance(result, WorkerFailure) for result in results.values())
+    assert len(started) == 3  # one worker was resumed after one safe preemption
+    assert preempted == [1]
+    assert summary["memory_preemption_count"] == 1
+    assert sampler.clock_advanced  # recovery refresh happened after cooldown began
+    assert any(len(pids) == 1 for pids in sampler.detailed_samples)
+    if stale_recovery_sample:
+        assert sampler.stale_recovery_returned
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires waitid with WNOWAIT")
+def test_detailed_scheduler_preserves_queued_success_during_host_pressure():
+    gate = multiprocessing.get_context("spawn").Event()
+
+    class CompletedWorkerSampler(_IdleSampler):
+        def sample_host(self):
+            return super().sample(())
+
+        def sample(self, pids):
+            if not pids:
+                return super().sample(pids)
+            gate.set()
+            deadline = time.monotonic() + 10
+            while not os.waitid(os.P_PID, pids[0], os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                if time.monotonic() >= deadline:
+                    pytest.fail("worker did not exit after reporting its result")
+                time.sleep(0.01)
+            return ResourceSample(0.0, 0.0, 0, 20 * GIB, 512 * GIB, 80)
+
+    def fail_on_preempt(*_args):
+        pytest.fail("completed worker was selected for preemption")
+
+    results, started, summary = run_adaptive_process_tasks(
+        _finish_when_sampled,
+        [(gate,)],
+        target_workers=4,
+        max_memory_bytes=64 * GIB,
+        resource_sampler=CompletedWorkerSampler(),
+        resource_mode="detailed",
+        heartbeat_seconds=0.01,
+        on_preempt=fail_on_preempt,
+    )
+
+    assert started == [0]
+    assert results == {0: "completed"}
+    assert summary["memory_preemption_count"] == 0
 
 
 def test_adaptive_scheduler_adds_a_bounded_eight_worker_run_when_cpu_is_idle():
