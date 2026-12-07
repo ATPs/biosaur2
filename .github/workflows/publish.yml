@@ -1,9 +1,11 @@
 name: Publish release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
 
 jobs:
   build:
@@ -15,6 +17,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.tag }}
     - name: Build wheels
       uses: pypa/cibuildwheel@v2.18.1
       env:
@@ -51,6 +55,6 @@ jobs:
       with:
         repo_token: ${{ secrets.GITHUB_TOKEN }}
         file: dist/*.whl
-        tag: ${{ github.ref }}
+        tag: ${{ inputs.tag }}
         overwrite: false
         file_glob: true

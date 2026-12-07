@@ -12,7 +12,7 @@ target/decoy-controlled local recovery, three named abundance measures,
 multi-run RT alignment, strong-to-weak feature matching, unified reusable caches, and
 bounded multi-file execution. The strict upstream-style detector remains
 available as `legacy` mode. See the
-[current release notes](https://github.com/ATPs/biosaur2/blob/main/updates/2026-07-31.md)
+[current release notes](https://github.com/ATPs/biosaur2/blob/main/updates/2026-12-07-v0.8.0-release-notes.md)
 and the earlier
 [Hybrid validation record](https://github.com/ATPs/biosaur2/blob/main/updates/2026-07-30.md)
 for scope and limitations.
@@ -23,7 +23,7 @@ for scope and limitations.
 pip install biosaur2
 ```
 
-Biosaur2 0.7.0 supports Python 3.12.
+Biosaur2 0.8.0 supports Python 3.12.
 
 DuckDB is recommended for Parquet and database output:
 
@@ -215,9 +215,8 @@ The Rust extension is engineered for maximum Linux binary portability:
   entries; dynamic dependencies are strictly limited to core OS libraries
   present on every RHEL 8/9/10 host (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1`,
   `ld-linux-x86-64.so.2`).
-- Official Linux release wheels are built inside `manylinux_2_28` (glibc 2.28),
-  so a single wheel runs directly across **RHEL 8, RHEL 9, and RHEL 10** (and
-  compatible Rocky/Alma/Oracle/Debian/Ubuntu distributions).
+- The 0.8.0 Linux wheel is built on Rocky Linux 8 (glibc 2.28), targeting
+  **RHEL 8, RHEL 9, and RHEL 10** and compatible x86-64 distributions.
 
 When building from source on a Linux host with Conda active, `build_support.py`
 automatically avoids Conda's newer glibc cross-linker in favor of `/usr/bin/gcc`
