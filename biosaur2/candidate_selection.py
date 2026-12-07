@@ -6,6 +6,7 @@ import logging
 
 import numpy as np
 
+from ._native_backend import get_native_module
 from .cutils import checking_cos_correlation_for_carbon, get_and_calc_apex_intensity_and_scan
 from .external_weak import append_rejected_candidate, remember_reject_snapshot
 from .parallel import run_process_tasks
@@ -57,6 +58,77 @@ def select_nonconflicting_isotope_candidates(
     original_by_candidate = {}
     if not ready:
         logger.info('No isotope clusters remained after smart mass accuracy filtering.')
+        logger.info('Number of detected isotope clusters: 0')
+        return ready_set, ready_final
+
+    native = get_native_module()
+    if native is not None:
+        hill_count = len(hills_dict['hills_idx_array_unique'])
+        raw_apex_int = hills_dict['hills_intensity_apex']
+        raw_apex_scan = hills_dict['hills_scan_apex']
+        if isinstance(raw_apex_int, np.ndarray) and isinstance(raw_apex_scan, np.ndarray):
+            apex_intensities = np.asarray(raw_apex_int, dtype=np.float64)
+            apex_scans = np.asarray(raw_apex_scan, dtype=np.int64)
+        else:
+            apex_intensities = np.empty(hill_count, dtype=np.float64)
+            apex_scans = np.empty(hill_count, dtype=np.int64)
+            for idx in range(hill_count):
+                _, a_int, a_scan = get_and_calc_apex_intensity_and_scan(hills_dict, idx)
+                apex_intensities[idx] = float(a_int)
+                apex_scans[idx] = int(a_scan)
+        if rt_dict is False:
+            apex_rts = np.asarray(hills_dict['rtApex'], dtype=np.float64)
+        else:
+            offset = int(data_start_id)
+            needed = apex_scans + offset
+            max_key = int(needed.max()) if needed.size else -1
+            min_key = int(needed.min()) if needed.size else 0
+            if min_key >= 0 and max_key >= 0 and max_key < 5_000_000 and len(rt_dict) == max_key + 1:
+                rt_dense = np.empty(max_key + 1, dtype=np.float64)
+                for k, v in rt_dict.items():
+                    rt_dense[int(k)] = float(v)
+                apex_rts = rt_dense[needed]
+            else:
+                apex_rts = np.fromiter(
+                    (float(rt_dict[int(sc) + offset]) for sc in apex_scans),
+                    dtype=np.float64,
+                    count=hill_count,
+                )
+        ready_list = list(ready) if not isinstance(ready, list) else ready
+        accepted_updates, rejected_updates, ready_set_list = native.select_nonconflicting_native(
+            ready_list,
+            apex_intensities,
+            apex_rts,
+            rejected_sink is not None,
+        )
+        for orig_idx, shortened, iso_len, new_n_iso, new_cos in accepted_updates:
+            cand = ready_list[orig_idx]
+            if shortened:
+                cand['cos_cor_isotopes'] = new_cos
+                cand['isotopes'] = list(cand['isotopes'][:iso_len])
+                cand['nIsotopes'] = new_n_iso
+                theor, exp = cand['intensity_array_for_cos_corr']
+                cand['intensity_array_for_cos_corr'] = [
+                    theor[:new_n_iso], exp[:new_n_iso]
+                ]
+            ready_final.append(cand)
+        for orig_idx, shortened, iso_len, new_n_iso, new_cos in rejected_updates:
+            cand = ready_list[orig_idx]
+            if rejected_sink is not None:
+                if shortened:
+                    remember_reject_snapshot(original_by_candidate, cand)
+                append_rejected_candidate(rejected_sink, original_by_candidate, cand)
+            if shortened:
+                cand['cos_cor_isotopes'] = new_cos
+                cand['isotopes'] = list(cand['isotopes'][:iso_len])
+                cand['nIsotopes'] = new_n_iso
+                theor, exp = cand['intensity_array_for_cos_corr']
+                cand['intensity_array_for_cos_corr'] = [
+                    theor[:new_n_iso], exp[:new_n_iso]
+                ]
+        ready_set = set(ready_set_list)
+        logger.info('Number of detected isotope clusters: %d', len(ready_final))
+        return ready_set, ready_final
 
     def conflict_key(candidate):
         return candidate_conflict_key(candidate, hills_dict)
@@ -147,6 +219,10 @@ def select_nonconflicting_isotope_candidates_parallel(
     ready, hills_dict, rt_dict, data_start_id, workers
 ):
     """Select independent hill-ID components then deterministically merge."""
+    if get_native_module() is not None:
+        return select_nonconflicting_isotope_candidates(
+            ready, hills_dict, rt_dict, data_start_id
+        )
     components = _candidate_component_indexes(ready)
     if len(components) <= 1:
         return select_nonconflicting_isotope_candidates(

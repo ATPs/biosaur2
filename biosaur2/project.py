@@ -44,7 +44,7 @@ def _scientific_command(command):
     index = 0
     while index < len(command):
         option = command[index]
-        if option in {"--workers", "--cache-dir", "--log-level"}:
+        if option in {"--workers", "--cache-dir", "--temp-dir", "--log-level"}:
             index += 2
             continue
         if option in {"--keep-cache", "--overwrite"}:
@@ -81,6 +81,7 @@ def _resume_option_signature(options):
         "scheduler_resource_mode",
         "cache_dir",
         "keep_cache",
+        "temp_dir",
         "log_level",
         "_cache_workspace",
         "_project_checkpoint_path",
@@ -200,6 +201,8 @@ def _project_worker_budgeted(task, allocated_workers):
         execution_command.extend(
             ("--cache-dir", task["cache_root"], "--keep-cache")
         )
+    if task.get("temp_dir"):
+        execution_command.extend(("--temp-dir", str(task["temp_dir"])))
     execution_task["execution_command"] = execution_command
     result = _project_worker(execution_task)
     result["allocated_workers"] = allocated_workers
@@ -275,6 +278,10 @@ def _command_for_run(run, paths, options):
         command.append("--overwrite")
     if options.get("pasef_float64"):
         command.append("--pasef-float64")
+    if options.get("raw_ms1_intensity_dtype", "float64") != "float64":
+        command.extend(
+            ("--raw-ms1-intensity-dtype", str(options["raw_ms1_intensity_dtype"]))
+        )
     write_ms1 = options.get("write_ms1")
     if write_ms1 is None:
         write_ms1 = options.get("mode", "legacy") == "hybrid"
@@ -1109,6 +1116,7 @@ def run_project(manifest, output_dir, project_db, **options):
                         if options["mode"] == "hybrid"
                         else None
                     ),
+                    "temp_dir": options.get("temp_dir"),
                     "force_overwrite": bool(
                         checkpoint and checkpoint.run_record(run.run_id)
                     ),

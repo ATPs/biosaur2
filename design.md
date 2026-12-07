@@ -63,10 +63,13 @@ legacy strict workflow unchanged.
 
 ### Raw MS1 store
 
-`RawMS1Store` is a compact, scan-indexed representation of the original MS1
-centroids. It retains scan identifiers, real RT seconds, m/z, intensity, FAIMS
-and ion-mobility metadata required by local extraction. The original signal is
-immutable and can be memory-mapped from a fingerprinted cache.
+`RawMS1Store` is a compact, scan-indexed CSR representation of the original MS1
+centroids. It retains scan identifiers, real RT seconds, m/z, intensity
+(`float64` by default, or opt-in `float32` via `--raw-ms1-intensity-dtype`),
+FAIMS and ion-mobility metadata required by local extraction. The original
+signal is immutable and can be memory-mapped from a fingerprinted cache. When
+no RT/m/z filter modifies the MS1 peaks, the Rust ingestion engine shares the
+decoded peak arrays zero-copy between `RawMS1Store` and detector spectra.
 
 ### Hills
 
@@ -76,11 +79,14 @@ ownership units. The strict detector may split hills at chromatographic
 valleys; hybrid local refinement may merge, extend, relink or segment evidence
 on a common scan/RT grid.
 
-Hill preprocessing groups aligned hill, scan and point indices in arrays.
-Valley detection uses running maxima over the existing smoothed intensities,
-and aggregation gathers each hill's points together in scan order. When
-splitting uses multiple workers, their results are remapped in input-hill
-order before deterministic IDs are assigned.
+When the bundled Rust/Rayon extension (`biosaur2._native`) is active, hill
+construction runs in shared memory: Phase 1 performs parallel adjacent-scan
+matching, Phase 2 propagates labels linearly, counting sort builds CSR hill
+slices, Rayon runs valley splitting and summary statistics in parallel, and
+deterministic hill IDs plus flat CSR m/z and ion-mobility bin indices are
+returned in a compact plain-dict CSR representation (`compact_hills.py`). The
+Cython fallback (`cutils.pyx`) uses the same valley-detection and deterministic
+ID-remapping rules.
 
 PASEF centroiding uses the m/z and mobility bins and tolerances to group
 nearby points within each scan. With `--pasef-float64`, the native kernel
@@ -669,6 +675,8 @@ MS1 output defaults on in Hybrid and off in Legacy; `--write-ms1` and
 | relaxed local minima/cosine | mono 2; channel 2; channels 2; cosine 0.95 | Guarded retry defaults. |
 | relaxed MS2 feature | false | Conservative MS2-only retry is disabled by default. |
 | standalone external ID | false | Use `--external-id` to collect weak candidates; Project keeps this enabled by default. |
+| temporary directory | `.` (`--temp-dir`) | Self-cleaning per-run `.biosaur2-tmp-*` root for DuckDB staging/spill, OpenMS rescue scratch, and temporary raw-MS1 workspaces when `--cache-dir`/`--keep-cache` are unset. |
+| raw MS1 intensity dtype | `float64` (`--raw-ms1-intensity-dtype`) | Storage dtype for `RawMS1Store.intensity` (`float32` opt-in halves intensity RAM/cache size; accumulation, NNLS, and ledger remain `float64`). |
 | project workers | 4 | Busy-core target for the adaptive Project manager; normal runs use four workers and declared allocation is bounded at 1.5x. |
 | scheduler heartbeat | 60 sec | Owned-process RSS/CPU/thread scan interval; auto mode reads only host memory every 5 sec. |
 | scheduler resource mode | `auto` | Fast host-memory admission; `detailed` retains complete Project PSS accounting. |
@@ -680,7 +688,8 @@ MS1 output defaults on in Hybrid and off in Legacy; `--write-ms1` and
 |---|---|
 | `main.py` | Strict detection orchestration, strict-stage cache and final residual strict detector. |
 | `candidate_selection.py`, `peak_splitting.py`, `strict_cache_writer.py` | Deterministic candidate conflict selection, disk-backed split result transport and asynchronous retained-cache publication. |
-| `hills.py`, `cutils.pyx` | Deterministic hill normalization and performance-critical detection routines. |
+| `rust/src/*.rs`, `_native_backend.py`, `compact_hills.py` | Portable PyO3/Rayon native extension (`biosaur2._native`, pure-Rust crates, `-static-libgcc`, scoped per-call thread pools) and compact CSR hill wrappers for mzML ingestion, hill detection/splitting, isotope clustering, greedy selection, strict residual ownership, generic MS2 association/local NNLS recovery, and strict quantification; disabled with `BIOSAUR2_DISABLE_RUST=1`. |
+| `hills.py`, `cutils.pyx` | Deterministic hill normalization and Cython fallback detection/refinement routines. |
 | `preprocessing.py`, `raw_ms1.py` | mzML ingestion, MS1/MS2 metadata and compact raw store/cache. |
 | `identifications.py`, `chemistry.py` | Percolator parsing/mapping, modification normalization, exact formulas and isotope libraries. |
 | `hybrid.py` | Stable compatibility imports for Hybrid data types, entry points and selected helpers. |

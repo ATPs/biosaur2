@@ -163,6 +163,20 @@ README.md and examples/hybrid_project_manifest.tsv.
         parser.add_argument("--cache-dir", default=str(default_cache_dir()), help="root for all raw, strict-stage, candidate, and project caches")
         parser.add_argument("--keep-cache", action="store_true", help="retain fingerprinted caches for later reuse")
         parser.add_argument(
+            "--temp-dir",
+            default=".",
+            help="root directory for self-cleaning per-run temporary files, DuckDB staging/spill, and OpenMS scratch directories",
+        )
+        parser.add_argument(
+            "--raw-ms1-intensity-dtype",
+            choices=("float64", "float32"),
+            default="float64",
+            help=_advanced_help(
+                show_all,
+                "storage dtype for per-run raw MS1 intensity arrays in Hybrid mode (float64 default; float32 halves raw-MS1 intensity RAM and cache size)",
+            ),
+        )
+        parser.add_argument(
             "--max-charge", "--max_charge", type=int, default=7,
             help="maximum feature/precursor charge hypothesis passed to each run",
         )

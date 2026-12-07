@@ -30,12 +30,26 @@ class NormalizedTrace:
 
 
 def normalize_trace(rt: Iterable[float], intensity: Iterable[float]) -> NormalizedTrace:
-    rt_values = np.asarray(list(rt), dtype=np.float64)
-    intensity_values = np.asarray(list(intensity), dtype=np.float64)
+    rt_values = np.asarray(rt if isinstance(rt, (np.ndarray, list, tuple)) else list(rt), dtype=np.float64)
+    intensity_values = np.asarray(
+        intensity if isinstance(intensity, (np.ndarray, list, tuple)) else list(intensity),
+        dtype=np.float64,
+    )
     if rt_values.size != intensity_values.size:
         raise ValueError("RT and intensity arrays must have equal length")
 
     flags = set()
+    n = rt_values.size
+    if n == 0:
+        return NormalizedTrace(rt_values, intensity_values, flags)
+
+    # Fast-path for already-clean strictly increasing LC-MS traces
+    if np.all(np.isfinite(rt_values)) and np.all(np.isfinite(intensity_values)):
+        if np.any(intensity_values < 0):
+            flags.add("negative_intensity")
+        if n == 1 or np.all(np.diff(rt_values) > 0):
+            return NormalizedTrace(rt_values, intensity_values, flags)
+
     finite = np.isfinite(rt_values) & np.isfinite(intensity_values)
     if not np.all(finite):
         flags.add("nonfinite_points_removed")

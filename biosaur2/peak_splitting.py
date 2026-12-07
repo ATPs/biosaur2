@@ -30,8 +30,8 @@ def _split_peaks_artifact_task(
 
 
 def _split_artifact_directory(args):
-    raw_cache = args.get('raw_ms1_cache_dir')
-    parent = Path(raw_cache) if raw_cache else Path(tempfile.gettempdir())
+    temp_root = args.get('_temp_dir') or args.get('raw_ms1_cache_dir')
+    parent = Path(temp_root) if temp_root else Path(tempfile.gettempdir())
     parent.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix='biosaur2-split-', dir=parent))
 

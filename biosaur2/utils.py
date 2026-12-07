@@ -10,6 +10,8 @@ import zlib
 import numpy as np
 import pandas as pd
 
+from ._native_backend import get_native_module
+from .compact_hills import has_csr_hills
 from .cutils import get_and_calc_apex_intensity_and_scan
 from .calibration import fit_mass_calibration
 from .spectra import extract_scan_number
@@ -513,6 +515,116 @@ def calc_peptide_features(
     quantification_args=None,
     spectra=None,
 ):
+    native = get_native_module()
+    if (
+        native is not None
+        and peptide_features
+        and RT_dict is not False
+        and has_csr_hills(hills_dict)
+        and hills_dict.get('hills_point_rt_array') is None
+        and isinstance(hills_dict.get('hills_intensity_apex'), np.ndarray)
+        and isinstance(hills_dict.get('hills_scan_apex'), np.ndarray)
+    ):
+        csr_offsets = hills_dict['_csr_offsets']
+        csr_scans = hills_dict['_csr_scans']
+        csr_intensity = hills_dict['_csr_intensity']
+        apex_int_arr = np.asarray(hills_dict['hills_intensity_apex'], dtype=np.float64)
+        apex_scan_arr = hills_dict['hills_scan_apex']
+        lengths_arr = hills_dict['hills_lengths']
+        scan_first_arr = hills_dict['_csr_scan_first']
+        scan_last_arr = hills_dict['_csr_scan_last']
+        im_arr = hills_dict.get('hills_im_median')
+        has_im = im_arr is not None
+        max_rt_key = max(RT_dict) if RT_dict else -1
+        rt_dense = np.full(max(0, max_rt_key + 1), np.nan, dtype=np.float64)
+        for k, v in RT_dict.items():
+            rt_dense[int(k)] = float(v)
+        faims_out = None if faims_val is None else float(faims_val)
+        neg_sign = -1 if negative_mode else 1
+        stored_scan_numbers = hills_dict.get('hills_scan_number_array')
+        spec_scan_numbers = (
+            [spec.get('scan_number') for spec in spectra]
+            if spectra is not None
+            else None
+        )
+        workers = max(
+            1,
+            int((quantification_args or {}).get('nprocs', 1) or 1),
+        )
+        feature_hill_lists = []
+        for pf in peptide_features:
+            mono_idx = int(pf['monoisotope idx'])
+            if isotopes_for_intensity == 0:
+                h_list = [mono_idx]
+            else:
+                isos = pf['isotopes']
+                if isotopes_for_intensity > 0:
+                    isos = isos[:isotopes_for_intensity]
+                h_list = [mono_idx] + [int(c['isotope_idx']) for c in isos]
+            feature_hill_lists.append(h_list)
+
+        int_apex_vec, int_sum_vec, area_sum_vec = native.calc_feature_quant_metrics_native(
+            csr_offsets,
+            csr_scans,
+            csr_intensity,
+            apex_int_arr,
+            rt_dense,
+            int(data_start_id),
+            feature_hill_lists,
+            workers,
+        )
+
+        for idx, pf in enumerate(peptide_features):
+            mono_idx = int(pf['monoisotope idx'])
+            mz = pf['hill_mz_1']
+            isos = pf['isotopes']
+            charge = pf['charge']
+            pf['mz'] = mz
+            pf['isoerror'] = isos[0]['mass_diff_ppm']
+            pf['isoerror2'] = isos[1]['mass_diff_ppm'] if len(isos) > 1 else -100
+            pf['nScans'] = int(lengths_arr[mono_idx])
+            pf['massCalib'] = mz * charge - 1.0072765 * charge * neg_sign
+            pf['intensityApex'] = float(int_apex_vec[idx])
+            pf['intensitySum'] = float(int_sum_vec[idx])
+
+            local_apex = int(apex_scan_arr[mono_idx])
+            first_scan = int(scan_first_arr[mono_idx])
+            last_scan = int(scan_last_arr[mono_idx])
+            pf['rtApex'] = float(rt_dense[local_apex + data_start_id])
+            pf['rtStart'] = float(rt_dense[first_scan + data_start_id])
+            pf['rtEnd'] = float(rt_dense[last_scan + data_start_id])
+
+            if spec_scan_numbers is not None:
+                pf['scanApex'] = spec_scan_numbers[local_apex]
+                pf['scanStart'] = spec_scan_numbers[first_scan]
+                pf['scanEnd'] = spec_scan_numbers[last_scan]
+            elif stored_scan_numbers is not None:
+                s = int(csr_offsets[mono_idx])
+                e = int(csr_offsets[mono_idx + 1])
+                mono_scans = csr_scans[s:e].tolist()
+                local_numbers = stored_scan_numbers[mono_idx]
+                apex_position = mono_scans.index(local_apex)
+                pf['scanApex'] = local_numbers[apex_position] if local_numbers else None
+                pf['scanStart'] = local_numbers[0] if local_numbers else None
+                pf['scanEnd'] = local_numbers[-1] if local_numbers else None
+            else:
+                pf['scanApex'] = None
+                pf['scanStart'] = None
+                pf['scanEnd'] = None
+
+            pf['FAIMS'] = faims_out
+            pf['im'] = float(im_arr[mono_idx]) if has_im else None
+
+            if include_mono_hills:
+                s = int(csr_offsets[mono_idx])
+                e = int(csr_offsets[mono_idx + 1])
+                pf['mono_hills_scan_lists'] = csr_scans[s:e].tolist()
+                pf['mono_hills_intensity_list'] = csr_intensity[s:e].tolist()
+
+            area_val = float(area_sum_vec[idx])
+            pf['area_sum'] = area_val if area_val == area_val else None
+
+        return peptide_features
 
     for pep_feature in peptide_features:
 

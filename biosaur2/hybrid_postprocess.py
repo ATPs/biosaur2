@@ -237,6 +237,34 @@ def run_hybrid_postprocessing(
     )
     direct.pop("strict_index", None)
     direct.pop("strict_hill_claims", None)
+    # Release heavy bin-lookup indices and raw detector spectrum peak arrays no
+    # longer needed after generic association completes, keeping peak RSS low
+    # before the final residual strict stage runs.
+    if not args.get("hybrid_stage_cache_dir") and not args.get("external_id"):
+        for context in strict_contexts:
+            hills = context.get("hills")
+            if isinstance(hills, dict):
+                for key in (
+                    "_mz_bin_offsets",
+                    "_mz_bin_hills",
+                    "_im_bin_offsets",
+                    "_im_bin_hills",
+                    "hills_mz_median_fast_dict",
+                    "hills_im_median_fast_dict",
+                ):
+                    hills.pop(key, None)
+            spectra = context.get("spectra")
+            if isinstance(spectra, list) and spectra and isinstance(spectra[0], dict):
+                context["spectra"] = [
+                    {
+                        "scan_index": spec.get("scan_index"),
+                        "scan_number": spec.get("scan_number"),
+                        "rt_sec": spec.get("rt_sec"),
+                    }
+                    for spec in spectra
+                ]
+        if hasattr(ingestion, "spectra") and isinstance(ingestion.spectra, list):
+            ingestion.spectra.clear()
     gc.collect()
     residual = run_final_residual_stage(
         run_id=run_id,

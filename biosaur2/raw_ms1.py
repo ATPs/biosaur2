@@ -16,6 +16,7 @@ from typing import Optional
 import numpy as np
 
 from .cutils import extract_traces_values
+from ._native_backend import get_native_module
 
 
 RAW_MS1_CACHE_VERSION = 2
@@ -168,32 +169,39 @@ class RawMS1Store:
         """Materialize ordinary centroid spectra from this immutable store."""
 
         spectra = []
+        max_kept = 0
+        raw_items = []
+        min_i = float(min_intensity)
+        min_m = float(min_mz)
+        max_m = float(max_mz)
         for local_index in range(self.scan_count):
             mz, intensity = self.scan(local_index)
-            keep = (
-                (intensity >= float(min_intensity))
-                & (mz >= float(min_mz))
-                & (mz <= float(max_mz))
-            )
-            if not np.any(keep):
+            keep = (intensity >= min_i) & (mz >= min_m) & (mz <= max_m)
+            count = int(np.count_nonzero(keep))
+            if count == 0:
                 continue
+            if count > max_kept:
+                max_kept = count
+            raw_items.append(
+                (
+                    local_index,
+                    np.asarray(mz[keep], dtype=np.float64),
+                    np.asarray(intensity[keep], dtype=np.float64),
+                )
+            )
+        shared_zeros = np.zeros(max_kept, dtype=np.float64)
+        shared_zeros.setflags(write=False)
+        for local_index, kept_mz, kept_int in raw_items:
             faims_cv = float(self.faims_cv[local_index])
+            scan_num = int(self.scan_number[local_index])
             spectrum = {
-                "m/z array": np.asarray(mz[keep], dtype=np.float64).copy(),
-                "intensity array": np.asarray(
-                    intensity[keep], dtype=np.float64
-                ).copy(),
-                "mean inverse reduced ion mobility array": np.zeros(
-                    int(np.count_nonzero(keep)), dtype=np.float64
-                ),
+                "m/z array": kept_mz,
+                "intensity array": kept_int,
+                "mean inverse reduced ion mobility array": shared_zeros[: kept_mz.size],
                 "ignore_ion_mobility": True,
                 "scan_index": int(self.source_scan_index[local_index]),
-                "scan_number": (
-                    None
-                    if int(self.scan_number[local_index]) < 0
-                    else int(self.scan_number[local_index])
-                ),
-                "scan_id": int(self.scan_number[local_index]),
+                "scan_number": None if scan_num < 0 else scan_num,
+                "scan_id": scan_num,
                 "rt_sec": float(self.rt_sec[local_index]),
             }
             if math.isfinite(faims_cv):
@@ -237,19 +245,33 @@ class RawMS1Store:
         local_indices = self.select_local_indices(
             rt_start_sec, rt_end_sec, faims_cv=faims_cv
         )
-        intensities, observed = extract_traces_values(
-            np.asarray(self.offsets, dtype=np.int64),
-            np.asarray(self.mz, dtype=np.float64),
-            np.asarray(self.intensity, dtype=np.float64),
-            np.asarray(local_indices, dtype=np.int64),
-            targets,
-            float(ppm),
-        )
+        native = get_native_module()
+        if native is not None and self.intensity.dtype in (np.float64, np.float32):
+            intensities, observed = native.extract_traces_values_native(
+                np.asarray(self.offsets, dtype=np.int64),
+                np.asarray(self.mz, dtype=np.float64),
+                self.intensity,
+                np.asarray(local_indices, dtype=np.int64),
+                targets,
+                float(ppm),
+            )
+        else:
+            intensities, observed = extract_traces_values(
+                np.asarray(self.offsets, dtype=np.int64),
+                np.asarray(self.mz, dtype=np.float64),
+                np.asarray(self.intensity, dtype=np.float64),
+                np.asarray(local_indices, dtype=np.int64),
+                targets,
+                float(ppm),
+            )
+        scan_idx_grid = self.source_scan_index[local_indices]
+        scan_num_grid = self.scan_number[local_indices]
+        rt_sec_grid = self.rt_sec[local_indices]
         return tuple(
             ExtractedTrace(
-                scan_index=self.source_scan_index[local_indices].copy(),
-                scan_number=self.scan_number[local_indices].copy(),
-                rt_sec=self.rt_sec[local_indices].copy(),
+                scan_index=scan_idx_grid,
+                scan_number=scan_num_grid,
+                rt_sec=rt_sec_grid,
                 intensity=intensities[index],
                 observed_mz=observed[index],
                 point_present=intensities[index] > 0,
@@ -261,7 +283,12 @@ class RawMS1Store:
 
 
 class RawMS1StoreBuilder:
-    def __init__(self):
+    def __init__(self, intensity_dtype=np.float64):
+        self.intensity_dtype = np.dtype(intensity_dtype)
+        if self.intensity_dtype not in (np.dtype(np.float64), np.dtype(np.float32)):
+            raise ValueError(
+                "raw MS1 intensity dtype must be float64 or float32"
+            )
         self.mz = []
         self.intensity = []
         self.source_scan_index = []
@@ -280,7 +307,7 @@ class RawMS1StoreBuilder:
         faims_cv: Optional[float],
     ):
         mz_values = np.asarray(mz, dtype=np.float64)
-        intensity_values = np.asarray(intensity, dtype=np.float64)
+        intensity_values = np.asarray(intensity, dtype=self.intensity_dtype)
         if mz_values.size != intensity_values.size:
             raise ValueError("raw MS1 m/z and intensity arrays have different lengths")
         finite = np.isfinite(mz_values) & np.isfinite(intensity_values)
@@ -305,7 +332,7 @@ class RawMS1StoreBuilder:
             intensity=(
                 np.concatenate(self.intensity)
                 if self.intensity
-                else np.empty(0, dtype=np.float64)
+                else np.empty(0, dtype=self.intensity_dtype)
             ),
             source_scan_index=np.asarray(self.source_scan_index, dtype=np.int32),
             scan_number=np.asarray(self.scan_number, dtype=np.int64),
@@ -332,6 +359,7 @@ def save_raw_ms1_cache(store: RawMS1Store, directory, source_path):
             "source_fingerprint": source_fingerprint(source_path),
             "scan_count": store.scan_count,
             "point_count": store.point_count,
+            "intensity_dtype": str(store.intensity.dtype),
             "arrays": list(_CACHE_ARRAYS),
         }
         with (staging / "manifest.json").open("w", encoding="utf-8") as handle:
@@ -344,7 +372,9 @@ def save_raw_ms1_cache(store: RawMS1Store, directory, source_path):
     return target
 
 
-def load_raw_ms1_cache(directory, source_path, *, mmap=True):
+def load_raw_ms1_cache(
+    directory, source_path, *, mmap=True, expected_intensity_dtype=None
+):
     """Load and validate a persisted RawMS1Store, optionally using mmap."""
 
     cache = Path(directory).resolve()
@@ -353,6 +383,14 @@ def load_raw_ms1_cache(directory, source_path, *, mmap=True):
     if manifest.get("cache_version") != RAW_MS1_CACHE_VERSION:
         raise IncompatibleRawMS1CacheError(
             "unsupported raw MS1 cache version"
+        )
+    cached_dtype = manifest.get("intensity_dtype", "float64")
+    if (
+        expected_intensity_dtype is not None
+        and str(np.dtype(expected_intensity_dtype)) != str(cached_dtype)
+    ):
+        raise IncompatibleRawMS1CacheError(
+            f"raw MS1 cache intensity dtype mismatch: {cached_dtype} != {expected_intensity_dtype}"
         )
     if manifest.get("arrays") != list(_CACHE_ARRAYS):
         raise ValueError("raw MS1 cache array manifest is incomplete")

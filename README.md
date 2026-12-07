@@ -109,11 +109,24 @@ weak-feature rescue summaries. Read
 for the manifest and the difference between same-run search and cross-run
 matching.
 
-## Cache reuse
+## Cache reuse and temporary files
 
-`--cache-dir` stores raw-MS1, strict-stage, candidate and project caches under
-one root. It defaults to `.biosaur2_cache` in the current directory and is
-cleaned after the job. Add `--keep-cache` to retain compatible layers:
+`--temp-dir` controls where Biosaur2 writes per-run scratch files (DuckDB
+output staging and spill directories, OpenMS rescue temp files, and—when
+neither `--cache-dir` nor `--keep-cache` is explicitly specified—the temporary
+raw-MS1 workspace). It defaults to `.` (the current working directory), creates
+a hidden per-invocation subdirectory (`.biosaur2-tmp-*`), and deletes it
+automatically on exit. On HPC servers with local NVMe scratch storage, point
+`--temp-dir` at the SSD:
+
+```bash
+biosaur2 sample.mzML.gz --feature-mode hybrid --workers 20 --temp-dir /fastIO
+```
+
+`--cache-dir` stores reusable raw-MS1, strict-stage, candidate and project
+caches under one root. It defaults to `.biosaur2_cache` in the current
+directory and is cleaned after the job unless `--keep-cache` is set. Add
+`--keep-cache` to retain compatible layers across repeated runs:
 
 ```bash
 biosaur2 sample.mzML.gz --feature-mode hybrid \
@@ -126,20 +139,98 @@ biosaur2 sample.mzML.gz --feature-mode hybrid \
 ```
 
 The second command reuses fingerprint-compatible layers and logs each cache
-hit. A changed scientific option invalidates only dependent layers. A new
-output path avoids overwriting the first result.
+hit. A changed scientific option (including `--raw-ms1-intensity-dtype`)
+invalidates only dependent layers. A new output path avoids overwriting the
+first result.
 
-## CPU use
+## Performance, parallelism, and portable Rust engine
 
-`--workers` is the total adaptive scheduling budget and defaults to 4. With
-several input files, Biosaur2 targets about four workers per active file. A
-Project may request up to three times the host's logical CPU count so serial phases
-can overlap; CPU and memory admission continue to prevent sustained saturation.
+### Native Rust/Rayon acceleration
+
+Biosaur2 ships with a compiled Rust native extension (`biosaur2._native`, built
+with PyO3 and Rayon) that accelerates the CPU- and memory-intensive stages of
+both Legacy and Hybrid workflows while keeping exact scientific thresholds and
+deterministic outputs:
+
+- **Streaming mzML / mzML.gz ingestion**: pure-Rust gzip decompression
+  (`flate2`/`miniz_oxide`), byte-level XML/cvParam parsing, Numpress decoding
+  (linear, pic, slof), and parallel batch decoding directly into compact CSR
+  `RawMS1Store` arrays (sharing MS1 arrays zero-copy with the detector whenever
+  no RT/m/z filter alters them).
+- **Hill detection, valley splitting, and CSR indexing**: parallel adjacent-scan
+  matching, linear-time hill label propagation, counting-sort CSR grouping,
+  parallel valley splitting, summary statistics, and flat CSR m/z & ion-mobility
+  bin indices (eliminating hundreds of millions of Python objects).
+- **Isotope clustering & conflict selection**: dynamic work-stealing Rayon
+  isotope discovery over flat CSR bins plus deterministic greedy conflict
+  selection.
+- **Residual ownership & quantification**: parallel binary-search raw-point
+  footprint mapping with ordered direct commits into `ResidualMS1Ledger`
+  (removing per-worker array duplication and temporary `.npy` spill files) and
+  parallel baseline-corrected area/apex quantification.
+- **Generic MS2 association & local recovery**: parallel target/decoy strict
+  association over a shared scan-point index and parallel local envelope
+  refinement with closed-form 1D/2D Gram-matrix NNLS deconvolution.
+
+### Scaling `--workers` and tuning memory
+
+`--workers` is the total CPU worker budget and defaults to `4`. With the Rust
+engine enabled, a single run scales efficiently to `20–40` threads using
+shared-memory Rayon threads instead of multi-process `fork()` copies, producing
+deterministic results independent of `--workers`. Rayon thread pools are scoped
+per kernel call and join all OS threads before returning to Python so
+multiprocessing, DuckDB, and OpenMS rescue never experience thread
+oversubscription or unsafe post-thread `fork()`.
+
+With several input files, Biosaur2 shares `--workers` across files (targeting
+about four workers per active file). A Project may request up to three times
+the host's logical CPU count so serial phases can overlap while CPU and memory
+admission prevent sustained saturation.
 
 Biosaur2 CLI commands set OpenMP, BLAS, NumExpr, vecLib and Arrow CPU/I/O
 thread pools to one before loading numerical libraries. DuckDB output staging
-closes its unused default connection and uses the effective run worker
-allocation for its configured connection.
+closes its unused default connection, sets `temp_directory` under `--temp-dir`,
+and uses the effective run worker allocation for its configured connection.
+
+To reduce memory usage further on very large LC-MS runs in Hybrid mode, you can
+opt in to 32-bit raw-MS1 intensity storage:
+
+```bash
+biosaur2 sample.mzML.gz --feature-mode hybrid \
+  --workers 20 --temp-dir /fastIO --raw-ms1-intensity-dtype float32
+```
+
+`--raw-ms1-intensity-dtype` defaults to `float64` (exact double precision).
+Setting `float32` halves the RAM and cache disk size of the raw MS1 intensity
+array (~7 significant digits) while keeping chromatographic trace accumulation,
+NNLS deconvolution, and the residual ownership ledger in `float64`.
+
+### Portable static linking (RHEL 8 / 9 / 10) and Cython fallback
+
+The Rust extension is engineered for maximum Linux binary portability:
+
+- Pure-Rust dependencies only (no external `libz.so`, `libstdc++.so`, or
+  `libomp.so` runtime links).
+- Links with `-static-libgcc -Wl,--as-needed` and zero embedded RPATH/RUNPATH
+  entries; dynamic dependencies are strictly limited to core OS libraries
+  present on every RHEL 8/9/10 host (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1`,
+  `ld-linux-x86-64.so.2`).
+- Official Linux release wheels are built inside `manylinux_2_28` (glibc 2.28),
+  so a single wheel runs directly across **RHEL 8, RHEL 9, and RHEL 10** (and
+  compatible Rocky/Alma/Oracle/Debian/Ubuntu distributions).
+
+When building from source on a Linux host with Conda active, `build_support.py`
+automatically avoids Conda's newer glibc cross-linker in favor of `/usr/bin/gcc`
+(override with `BIOSAUR2_RUST_LINKER=/path/to/cc`). To require Rust during
+build (fail instead of falling back to Cython), set `BIOSAUR2_REQUIRE_RUST=1`.
+
+The original Cython (`cutils.pyx`) and Python reference paths remain intact as
+a fallback. To disable the Rust extension at build time or runtime (for
+diagnostics or A/B comparison), set:
+
+```bash
+BIOSAUR2_DISABLE_RUST=1 biosaur2 sample.mzML.gz --feature-mode hybrid
+```
 
 ## Learn the terms
 

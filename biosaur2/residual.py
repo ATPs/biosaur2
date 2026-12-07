@@ -105,13 +105,19 @@ class ResidualMS1Ledger:
 
         digest = hashlib.sha256()
         point_indices = np.flatnonzero(self._claimed)
-        digest.update(struct.pack("<Q", point_indices.size))
-        for point_index in point_indices:
-            digest.update(
-                struct.pack(
-                    "<Qd", int(point_index), float(self._claimed[point_index])
-                )
-            )
+        count = int(point_indices.size)
+        digest.update(struct.pack("<Q", count))
+        if count:
+            record_dtype = np.dtype([("i", "<u8"), ("v", "<f8")], align=False)
+            chunk_size = 262144
+            buf = np.empty(min(count, chunk_size), dtype=record_dtype)
+            for start in range(0, count, chunk_size):
+                end = min(start + chunk_size, count)
+                chunk = buf[: end - start]
+                idx_slice = point_indices[start:end]
+                chunk["i"] = idx_slice
+                chunk["v"] = self._claimed[idx_slice]
+                digest.update(memoryview(chunk))
         return digest.hexdigest()
 
     def footprint_overlap(self, footprint: ComponentFootprint) -> ComponentOverlap:

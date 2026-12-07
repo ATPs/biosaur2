@@ -22,6 +22,34 @@ def default_cache_dir() -> Path:
     return Path.cwd() / ".biosaur2_cache"
 
 
+@dataclass(frozen=True)
+class TempWorkspace:
+    """Self-cleaning per-invocation scratch directory rooted at --temp-dir."""
+
+    root: Path
+    workspace: Path
+
+    @classmethod
+    def create(cls, temp_dir="."):
+        root = Path(temp_dir).resolve()
+        if root.exists() and not root.is_dir():
+            raise NotADirectoryError(
+                "temp directory path exists and is not a directory: %s" % root
+            )
+        root.mkdir(parents=True, exist_ok=True)
+        identifier = ".biosaur2-tmp-%d-%d-%s" % (
+            int(time.time()),
+            os.getpid(),
+            uuid.uuid4().hex[:8],
+        )
+        workspace = root / identifier
+        workspace.mkdir(parents=True, exist_ok=True)
+        return cls(root=root, workspace=workspace)
+
+    def cleanup(self):
+        shutil.rmtree(self.workspace, ignore_errors=True)
+
+
 def _safe_name(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip(".-")
     return cleaned or "run"

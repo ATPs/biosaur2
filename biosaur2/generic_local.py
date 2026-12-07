@@ -9,6 +9,7 @@ from typing import Mapping, Optional, Sequence
 
 import numpy as np
 
+from ._native_backend import get_native_module
 from .chemistry import PROTON_MASS
 from .confidence import TargetDecoyCompetition, target_decoy_q_values
 from .cutils import generic_local_component_metrics
@@ -367,6 +368,111 @@ def _evaluate_generic_local_pair_batch(store, event_pairs, options):
     )
 
 
+_LOCAL_SCORE_COMPONENT_NAMES = (
+    "mass_support",
+    "isotope_cosine_support",
+    "event_apex_support",
+    "coelution_support",
+    "point_support",
+    "channel_support",
+)
+
+
+def _pack_local_event_for_native(event):
+    def _opt_f(val):
+        if val is None:
+            return None
+        try:
+            v = float(val)
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+    ch = event.get("charge")
+    prec = event.get("precursor_ms1_index")
+    return (
+        _opt_f(event.get("selected_ion_mz")),
+        None if ch is None else int(ch),
+        _opt_f(event.get("rt_sec")),
+        _opt_f(event.get("isolation_target_mz")),
+        _opt_f(event.get("isolation_lower_offset")),
+        _opt_f(event.get("isolation_upper_offset")),
+        _opt_f(event.get("faims_cv")),
+        None if prec is None else int(prec),
+    )
+
+
+def _decode_native_local_candidate(event, raw, *, ppm, relaxed):
+    if isinstance(raw, str):
+        return GenericLocalCandidate(event, raw, None)
+    grid_scan_index = raw["grid_scan_index"]
+    grid_scan_number = raw["grid_scan_number"]
+    grid_rt_sec = raw["grid_rt_sec"]
+    traces = tuple(
+        ExtractedTrace(
+            scan_index=grid_scan_index,
+            scan_number=grid_scan_number,
+            rt_sec=grid_rt_sec,
+            intensity=intensity,
+            observed_mz=observed,
+            point_present=intensity > 0,
+            target_mz=float(tmz),
+            ppm=float(ppm),
+        )
+        for tmz, intensity, observed in zip(
+            raw["trace_target_mzs"],
+            raw["trace_intensities"],
+            raw["trace_observed_mzs"],
+        )
+    )
+    edits = tuple(
+        SegmentEdit(
+            action=ed[0],
+            before=tuple(tuple(p) for p in ed[1]),
+            after=tuple(tuple(p) for p in ed[2]),
+            objective_before=float(ed[3]),
+            objective_after=float(ed[4]),
+            accepted=bool(ed[5]),
+            reason=ed[6],
+        )
+        for ed in raw["edits"]
+    )
+    score_components = tuple(
+        zip(_LOCAL_SCORE_COMPONENT_NAMES, (float(v) for v in raw["score_components"]))
+    )
+    return GenericLocalCandidate(
+        event=event,
+        status=raw["status"],
+        score=float(raw["score"]),
+        isotope_error=int(raw["isotope_error"]),
+        mono_mz=float(raw["mono_mz"]),
+        neutral_mass=float(raw["neutral_mass"]),
+        rt_start_sec=float(raw["rt_start_sec"]),
+        rt_apex_sec=float(raw["rt_apex_sec"]),
+        rt_end_sec=float(raw["rt_end_sec"]),
+        scan_apex=int(raw["scan_apex"]),
+        width_sec=float(raw["width_sec"]),
+        mono_points=int(raw["mono_points"]),
+        point_count=int(raw["point_count"]),
+        supported_channels=int(raw["supported_channels"]),
+        isotope_cosine=float(raw["isotope_cosine"]),
+        isotope_apex_spread_sec=float(raw["isotope_apex_spread_sec"]),
+        selected_event_mz_error_ppm=float(raw["selected_event_mz_error_ppm"]),
+        traces=traces,
+        segment_slice=(int(raw["segment_slice"][0]), int(raw["segment_slice"][1])),
+        relaxed=bool(relaxed),
+        selected_event_apex_ratio=float(raw["selected_event_apex_ratio"]),
+        score_components=score_components,
+        boundary_truncated=bool(raw["boundary_truncated"]),
+        allocated_trace_values=tuple(raw["allocated_trace_values"]),
+        edit_history=edits,
+        component_count=int(raw["component_count"]),
+        allocation_group_key=raw["allocation_group_key"],
+        allocation_component_index=int(raw["allocation_component_index"]),
+        deconvolution_status=raw["deconvolution_status"],
+        intensity_conserved=bool(raw["intensity_conserved"]),
+    )
+
+
 def evaluate_generic_local_candidate_pairs(
     store,
     target_events,
@@ -375,17 +481,66 @@ def evaluate_generic_local_candidate_pairs(
     workers=1,
     **options,
 ):
-    """Evaluate paired hypotheses in deterministic event order.
-
-    Linux workers inherit the read-only raw/residual store, so large MS1
-    arrays are not serialized once per event.  Each result batch is returned
-    in its original range order, independent of worker completion order.
-    """
+    """Evaluate paired hypotheses in deterministic event order."""
 
     targets = tuple(target_events)
     decoys = tuple(decoy_events)
     if len(targets) != len(decoys):
         raise ValueError("target and decoy event counts differ")
+    if not targets:
+        return (), ()
+
+    native = get_native_module()
+    if (
+        native is not None
+        and isinstance(store, RawMS1Store)
+        and store.intensity.dtype in (np.float64, np.float32)
+    ):
+        ppm = float(options.get("ppm", 10.0))
+        rt_tol = float(options.get("rt_tolerance_sec", 120.0))
+        iso_count = int(options.get("isotope_count", GENERIC_LOCAL_ISOTOPE_COUNT))
+        iso_errors = sorted(
+            {
+                int(v)
+                for v in options.get("isotope_errors", GENERIC_LOCAL_ISOTOPE_ERRORS)
+                if int(v) >= 0
+            }
+        )
+        relaxed = bool(options.get("relaxed", False))
+        t_raw, d_raw = native.evaluate_generic_local_pairs_native(
+            np.asarray(store.offsets, dtype=np.int64),
+            np.asarray(store.mz, dtype=np.float64),
+            store.intensity,
+            np.asarray(store.source_scan_index, dtype=np.int32),
+            np.asarray(store.scan_number, dtype=np.int64),
+            np.asarray(store.rt_sec, dtype=np.float64),
+            np.asarray(store.faims_cv, dtype=np.float64),
+            bool(store._rt_is_monotonic),
+            [_pack_local_event_for_native(ev) for ev in targets],
+            [_pack_local_event_for_native(ev) for ev in decoys],
+            float(options["width_limit_sec"]),
+            ppm,
+            rt_tol,
+            iso_count,
+            iso_errors,
+            int(options.get("min_mono_points", 3)),
+            int(options.get("min_channel_points", 3)),
+            int(options.get("min_supported_channels", 2)),
+            float(options.get("min_cosine", 0.90)),
+            relaxed,
+            max(1, int(workers)),
+        )
+        return (
+            tuple(
+                _decode_native_local_candidate(ev, r, ppm=ppm, relaxed=relaxed)
+                for ev, r in zip(targets, t_raw)
+            ),
+            tuple(
+                _decode_native_local_candidate(ev, r, ppm=ppm, relaxed=relaxed)
+                for ev, r in zip(decoys, d_raw)
+            ),
+        )
+
     pairs = tuple(
         (index, target, decoy)
         for index, (target, decoy) in enumerate(zip(targets, decoys))

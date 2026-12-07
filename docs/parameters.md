@@ -12,10 +12,11 @@ scientific tolerance changes on representative data.
 | `--format` | legacy: `tsv`; hybrid: `parquet` | One format for features and every explicitly requested diagnostic table. `duckdb` stores all tables for one input in one database. |
 | `-o` | beside input | Output file/prefix for one input; output directory for several inputs. |
 | `--rt-min-sec`, `--rt-max-sec` | unbounded | Inclusive retention-time bounds in seconds for legacy mzML feature detection. Either bound can be supplied alone. |
-| `--workers` | 4 | Total CPU budget shared dynamically across input files and their per-run work. |
+| `--workers` | 4 | Total CPU worker budget (shared-memory Rust/Rayon threads within a run and adaptive process slots across multiple files; scales cleanly to 20–40 cores with deterministic outputs). |
+| `--temp-dir` | `.` | Root directory for self-cleaning per-run temporary files (`.biosaur2-tmp-*`), DuckDB staging/spill, OpenMS rescue scratch, and—when neither `--cache-dir` nor `--keep-cache` is specified—temporary raw-MS1 workspaces. Point to a fast local NVMe SSD on HPC servers. |
 | `--log-level` | `info` | Console verbosity: `quiet` keeps errors only; `warning`, `info`, and `debug` add progressively more detail. Every log line includes a time. Debug records stage start/completion and `runtime_sec`. Project runs stream child-process logs live; those lines identify the run and process. |
-| `--cache-dir` | `.biosaur2_cache` | Root for raw, strict-stage, candidate and project caches. |
-| `--keep-cache` | false | Retain compatible caches; otherwise the job's cache namespace is cleaned at completion. |
+| `--cache-dir` | `.biosaur2_cache` | Root for retained or explicit raw, strict-stage, candidate and project caches. |
+| `--keep-cache` | false | Retain compatible caches under `--cache-dir`; otherwise temporary workspaces are cleaned at completion. |
 | `--overwrite` | false | Atomically replace existing complete outputs. |
 
 For example, `biosaur2 input.mzML.gz --rt-min-sec 600 --rt-max-sec 900`
@@ -259,6 +260,25 @@ explicit positive number disables adaptation.
 `--relaxed-ms2-feature` is false by default. It permits one guarded retry for
 otherwise unresolved MS2 evidence; it does not relax features with no MS2
 support.
+
+## Performance, memory, and native Rust engine (`--help-all`)
+
+| Option / Env var | Default | Meaning |
+| --- | --- | --- |
+| `--temp-dir` | `.` | Creates a hidden `.biosaur2-tmp-*` directory inside the given path for DuckDB staging/spill, OpenMS FFI temp files, fallback scratch artifacts, and (unless `--cache-dir` or `--keep-cache` is explicitly set) the temporary raw-MS1 workspace. Removed automatically on exit. |
+| `--raw-ms1-intensity-dtype` | `float64` | Numeric dtype (`float64` or `float32`) for the raw MS1 intensity array in Hybrid mode (`biosaur2` and `biosaur2 project run`). `float32` halves raw-MS1 intensity RAM and cache disk size (~7 significant digits) while keeping trace accumulation, NNLS deconvolution, and `ResidualMS1Ledger` in `float64`. Part of both raw-MS1 and strict-stage cache signatures. |
+| `BIOSAUR2_DISABLE_RUST` | unset | Set to `1` to disable the compiled Rust/Rayon native extension (`biosaur2._native`) and fall back to the Python/Cython reference implementation. |
+
+When `biosaur2._native` is present, streaming mzML/Numpress decoding, hill
+detection and valley splitting, CSR bin indexing, isotope clustering,
+deterministic conflict selection, strict residual ownership commitment, generic
+MS2 target/decoy association, generic local NNLS recovery, and strict
+quantification run in scoped multi-threaded Rayon pools over shared memory. All
+worker threads are joined before returning to Python, keeping subsequent
+`fork()`, DuckDB, and OpenMS rescue calls safe and deterministic across worker
+counts. Release Linux wheels target `manylinux_2_28` with pure-Rust crates,
+`-static-libgcc`, and zero RPATH entries for portability across RHEL 8, RHEL 9,
+and RHEL 10.
 
 ## Other advanced controls
 

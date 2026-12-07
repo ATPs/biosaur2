@@ -9,6 +9,8 @@ import time
 
 import numpy as np
 
+from ._native_backend import get_native_module
+from .compact_hills import ensure_csr_hills
 from .confidence import (
     TargetDecoyCompetition,
     deterministic_decoy_shift,
@@ -138,13 +140,128 @@ def _generic_standard_link_task(ms2_rows, ingestion, strict_contexts, args):
     return links, summary, time.monotonic() - started
 
 
+def _pack_ms2_events_for_native(rows, ms1_metadata):
+    packed = []
+    for row in rows:
+        faims = row.get("faims_cv")
+        precursor = row.get("precursor_ms1_index")
+        if faims is None and precursor is not None:
+            faims = ms1_metadata.get(int(precursor), {}).get("faims_cv")
+        faims_opt = None
+        if faims is not None:
+            try:
+                fv = float(faims)
+                if math.isfinite(fv):
+                    faims_opt = fv
+            except (TypeError, ValueError):
+                pass
+        def _opt_float(val):
+            if val is None:
+                return None
+            try:
+                v = float(val)
+                return v if math.isfinite(v) else None
+            except (TypeError, ValueError):
+                return None
+        ch = row.get("charge")
+        ch_opt = None if ch is None else int(ch)
+        prec_opt = None if precursor is None else int(precursor)
+        packed.append((
+            int(row["ms2_event_id"]),
+            _opt_float(row.get("selected_ion_mz")),
+            ch_opt,
+            _opt_float(row.get("rt_sec")),
+            prec_opt,
+            _opt_float(row.get("isolation_target_mz")),
+            _opt_float(row.get("isolation_lower_offset")),
+            _opt_float(row.get("isolation_upper_offset")),
+            _opt_float(row.get("selected_ion_intensity")),
+            faims_opt,
+        ))
+    return packed
+
+
 def generic_standard_link_pair(
     run_id, ms2_rows, ingestion, strict_contexts, args
 ):
-    """Build target and decoy links independently, sharing forked read-only state."""
+    """Build target and decoy links independently, sharing read-only state."""
 
     target_rows = tuple(ms2_rows)
     decoy_rows = tuple(_generic_decoy_rows(run_id, target_rows))
+    native = get_native_module()
+    if native is not None and strict_contexts:
+        started = time.monotonic()
+        workers = max(1, int(args.get("nprocs", 1) or 1))
+        offsets = [int(v) for v in args.get("generic_ms2_isotope_errors", (0, 1, 2, 3))]
+        packed_targets = _pack_ms2_events_for_native(target_rows, ingestion.ms1_metadata)
+        packed_decoys = _pack_ms2_events_for_native(decoy_rows, ingestion.ms1_metadata)
+        contexts_py = []
+        for strict in strict_contexts:
+            hills = strict["hills"]
+            csr = ensure_csr_hills(hills)
+            spectra = strict["spectra"]
+            rt_by_local = strict["rt_by_local"]
+            max_k = max(rt_by_local) if rt_by_local else -1
+            rt_arr = np.zeros(max(len(spectra), max_k + 1), dtype=np.float64)
+            for k, v in rt_by_local.items():
+                rt_arr[int(k)] = float(v)
+            source_scans = np.fromiter(
+                (int(spec["scan_index"]) for spec in spectra),
+                dtype=np.int32,
+                count=len(spectra),
+            )
+            cands_py = []
+            for cand in strict["candidates"]:
+                mono_idx = int(cand["monoisotope idx"])
+                isos = cand.get("isotopes", ())
+                hill_indices = [mono_idx] + [int(it["isotope_idx"]) for it in isos]
+                errs = [abs(float(it.get("mass_diff_ppm", math.inf))) for it in isos]
+                mean_err = float(np.mean(errs)) if errs else None
+                cands_py.append((
+                    int(cand["feature_idx"]),
+                    mono_idx,
+                    int(cand["charge"]),
+                    float(cand["hill_mz_1"]),
+                    float(cand.get("cos_cor_isotopes", 0.0)),
+                    int(cand.get("nIsotopes", len(hill_indices))),
+                    mean_err,
+                    hill_indices,
+                ))
+            faims_cv = strict["faims_cv"]
+            contexts_py.append((
+                None if faims_cv is None else float(faims_cv),
+                np.asarray(hills["hills_mz_median"], dtype=np.float64),
+                np.asarray(csr["offsets"], dtype=np.int64),
+                np.asarray(csr["scans"], dtype=np.int32),
+                np.asarray(csr["mz"], dtype=np.float64),
+                np.asarray(csr["intensity"], dtype=np.float64),
+                rt_arr,
+                source_scans,
+                cands_py,
+            ))
+        (t_links, t_summary), (d_links, d_summary) = native.generic_standard_link_pair_native(
+            str(run_id),
+            packed_targets,
+            packed_decoys,
+            contexts_py,
+            int(args["cmin"]),
+            int(args["cmax"]),
+            float(args["generic_ms2_ppm"]),
+            float(args["ms2_rt_tolerance_sec"]),
+            float(args.get("itol", args.get("generic_ms2_ppm", 10.0))),
+            offsets,
+            workers,
+        )
+        elapsed = time.monotonic() - started
+        logger.debug(
+            "Hybrid generic target/decoy association native Rayon pass complete: "
+            "runtime_sec=%.3f workers=%d events=%d",
+            elapsed,
+            workers,
+            len(target_rows),
+        )
+        return (t_links, t_summary, elapsed), (d_links, d_summary, elapsed)
+
     task_args = (
         (target_rows, ingestion, strict_contexts, args),
         (decoy_rows, ingestion, strict_contexts, args),

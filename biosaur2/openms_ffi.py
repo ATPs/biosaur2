@@ -391,7 +391,8 @@ def _no_candidate_summary():
 
 
 def execute_rescue(*, source, run_id, candidates, existing_features, ms1_rows,
-                   next_feature_id, workers, executable, existing_rt_scale=1.0):
+                   next_feature_id, workers, executable, existing_rt_scale=1.0,
+                   temp_dir=None):
     """Run FFId and return new rows, links, existing support deltas and summary."""
 
     candidates = list(candidates)
@@ -401,7 +402,11 @@ def execute_rescue(*, source, run_id, candidates, existing_features, ms1_rows,
     if len(candidate_by_psm) != len(candidates):
         raise OpenMSFFIError("rescue candidates contain duplicate PSM IDs")
     version = _openms_version(executable)
-    with tempfile.TemporaryDirectory(prefix="biosaur2-openms-ffi-") as temporary:
+    if temp_dir is not None:
+        Path(temp_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="biosaur2-openms-ffi-", dir=None if temp_dir is None else str(temp_dir)
+    ) as temporary:
         temporary = Path(temporary)
         idxml = temporary / "input.idXML"
         featurexml = temporary / "result.featureXML"
@@ -543,6 +548,7 @@ def rescue_hybrid_results(*, source, run_id, assays, audit_by_event, feature_row
             next_feature_id=next_feature_id,
             workers=int(args.get("nprocs", args.get("workers", 1))),
             executable=executable,
+            temp_dir=args.get("_temp_dir"),
         )
     except (OpenMSFFIError, etree.XMLSyntaxError, OSError) as exc:
         logger.warning("FeatureFinderIdentification rescue skipped: %s", exc)
@@ -686,7 +692,7 @@ def _new_ms2_rows(links, candidates):
 
 
 def _standalone_merge(source, feature_table, event_table, identification_table,
-                      q_value_max, executable_path, workers):
+                      q_value_max, executable_path, workers, temp_dir=None):
     from .preprocessing import collect_mzml_metadata
 
     feature_table = _append_quality_column(feature_table)
@@ -732,7 +738,7 @@ def _standalone_merge(source, feature_table, event_table, identification_table,
         source=str(source), run_id=next(iter(run_ids)), candidates=candidates,
         existing_features=feature_table.to_pylist(), ms1_rows=ms1_rows,
         next_feature_id=next_id, workers=workers, executable=executable,
-        existing_rt_scale=60.0,
+        existing_rt_scale=60.0, temp_dir=temp_dir,
     )
     summary["psm_q_value_max"] = float(q_value_max)
     args = _standalone_args(feature_table)
@@ -886,7 +892,7 @@ def _publish_parquet(targets, tables, provenance):
         raise
 
 
-def rescue_completed_output(*, source, output, q_value_max, executable_path, workers):
+def rescue_completed_output(*, source, output, q_value_max, executable_path, workers, temp_dir=None):
     """Atomically merge FFId rescue results into an existing Hybrid output."""
 
     source = Path(source)
@@ -894,11 +900,12 @@ def rescue_completed_output(*, source, output, q_value_max, executable_path, wor
     if not source.is_file():
         raise FileNotFoundError("mzML input does not exist: %s" % source)
     if output.suffix.lower() == ".duckdb":
-        return _rescue_duckdb(source, output, q_value_max, executable_path, workers)
+        return _rescue_duckdb(source, output, q_value_max, executable_path, workers, temp_dir=temp_dir)
     targets, tables, provenance = _read_parquet_output(source, output)
+    extra = (temp_dir,) if temp_dir is not None else ()
     features, events, _deltas, summary = _standalone_merge(
         source, tables["features"], tables["ms2_events"], tables["identifications"],
-        q_value_max, executable_path, workers,
+        q_value_max, executable_path, workers, *extra,
     )
     if summary["status"] == "no_candidates":
         return summary
@@ -911,7 +918,7 @@ def rescue_completed_output(*, source, output, q_value_max, executable_path, wor
     return summary
 
 
-def _rescue_duckdb(source, output, q_value_max, executable_path, workers):
+def _rescue_duckdb(source, output, q_value_max, executable_path, workers, temp_dir=None):
     try:
         import duckdb
     except ImportError as exc:
@@ -938,9 +945,10 @@ def _rescue_duckdb(source, output, q_value_max, executable_path, workers):
     _validate_source_provenance(provenance, source)
     original_feature_rows = tables["features"].num_rows
     original_event_rows = tables["ms2_events"].num_rows
+    extra = (temp_dir,) if temp_dir is not None else ()
     features, events, deltas, summary = _standalone_merge(
         source, tables["features"], tables["ms2_events"], tables["identifications"],
-        q_value_max, executable_path, workers,
+        q_value_max, executable_path, workers, *extra,
     )
     if summary["status"] == "no_candidates":
         return summary

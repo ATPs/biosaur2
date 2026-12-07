@@ -49,10 +49,14 @@ UPSTREAM_ARGUMENTS = (
 
 
 def strict_stage_argument_signature(args):
-    return {
+    signature = {
         name: args.get(name)
         for name in UPSTREAM_ARGUMENTS
     }
+    signature["raw_ms1_intensity_dtype"] = str(
+        args.get("raw_ms1_intensity_dtype", "float64")
+    )
+    return signature
 
 
 def _implementation_signature(package=None, cutils_extension=None):
@@ -73,6 +77,8 @@ def _implementation_signature(package=None, cutils_extension=None):
         "direct_competitors.py",
         "stage_cache.py",
         "external_weak.py",
+        "_native_backend.py",
+        "compact_hills.py",
     ):
         path = package / name
         digest.update(name.encode())

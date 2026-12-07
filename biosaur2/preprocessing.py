@@ -6,10 +6,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 import logging
 import math
+import os
 import shutil
 
 import numpy as np
 
+from ._native_backend import get_native_module
 from .cutils import centroid_pasef_scan, centroid_pasef_scan_fast
 from .output import input_stem
 from .schema import (
@@ -21,6 +23,7 @@ from .schema import (
 from .spectra import extract_scan_number, faims_value, retention_time_seconds
 from .raw_ms1 import (
     IncompatibleRawMS1CacheError,
+    RawMS1Store,
     RawMS1StoreBuilder,
     load_raw_ms1_cache,
     save_raw_ms1_cache,
@@ -325,13 +328,167 @@ def _resolve_ms2_precursors(rows, ms1_by_native_id):
         row["precursor_resolution"] = "preceding_ms1"
 
 
+def _can_use_native_mzml_reader(path, iter_fn, expected_qualname):
+    return (
+        get_native_module() is not None
+        and isinstance(path, (str, os.PathLike))
+        and os.path.isfile(path)
+        and getattr(iter_fn, "__module__", None) == "biosaur2.utils"
+        and getattr(iter_fn, "__qualname__", None) == expected_qualname
+    )
+
+
+def _ingest_mzml_native(args, *, collect_ms1, collect_ms2, collect_raw_ms1, raw_dtype):
+    from . import utils
+
+    native = get_native_module()
+    workers = max(1, int(args.get("nprocs", 1) or 1))
+    combine_every = args["combine_every"]
+    payload = native.ingest_mzml_native(
+        str(args["file"]),
+        input_stem(args["file"]),
+        bool(collect_ms1),
+        bool(collect_ms2),
+        bool(collect_raw_ms1),
+        float(args["mini"]),
+        float(args["minmz"]),
+        float(args["maxmz"]),
+        args.get("rt_min_sec"),
+        args.get("rt_max_sec"),
+        str(args.get("input_rt_unit", "seconds")),
+        str(np.dtype(raw_dtype)) == "float32",
+        workers,
+    )
+
+    mismatch = payload["scan_id_mismatch"]
+    if mismatch is not None and not utils._SCAN_ID_MISMATCH_WARNED:
+        utils.logger.warning(
+            "Mismatch between spectrum id scan= value (%d) and index+1 (%d). "
+            "Using scan= value for scan_id/scanApex.",
+            mismatch[0],
+            mismatch[1],
+        )
+        utils._SCAN_ID_MISMATCH_WARNED = True
+
+    raw_dict = payload["raw"]
+    raw_store = (
+        None
+        if raw_dict is None
+        else RawMS1Store(
+            offsets=raw_dict["offsets"],
+            mz=raw_dict["mz"],
+            intensity=raw_dict["intensity"],
+            source_scan_index=raw_dict["source_scan_index"],
+            scan_number=raw_dict["scan_number"],
+            rt_sec=raw_dict["rt_sec"],
+            faims_cv=raw_dict["faims_cv"],
+        )
+    )
+
+    det = payload["det"]
+    det_offsets = det["offsets"]
+    det_mz = det["mz"]
+    det_int = det["intensity"]
+    det_im = det["im"]
+    det_has_im = det["has_im"]
+    det_scan_index = det["scan_index"]
+    det_scan_number = det["scan_number"]
+    det_rt_sec = det["rt_sec"]
+    det_faims_cv = det["faims_cv"]
+    n_det = int(det_scan_index.size)
+
+    shared_zeros = None
+    if det_im is None and n_det > 0:
+        max_len = int(np.max(np.diff(det_offsets)))
+        shared_zeros = np.zeros(max_len, dtype=np.float64)
+        shared_zeros.setflags(write=False)
+
+    spectra = []
+    for i in range(n_det):
+        s = int(det_offsets[i])
+        e = int(det_offsets[i + 1])
+        scan_num = int(det_scan_number[i])
+        faims_val = float(det_faims_cv[i])
+        spec = {
+            "m/z array": det_mz[s:e],
+            "intensity array": det_int[s:e],
+            "scan_index": int(det_scan_index[i]),
+            "scan_number": scan_num,
+            "scan_id": scan_num,
+            "rt_sec": float(det_rt_sec[i]),
+        }
+        if det_im is None:
+            spec["ignore_ion_mobility"] = True
+            spec["mean inverse reduced ion mobility array"] = shared_zeros[: e - s]
+        else:
+            if not bool(det_has_im[i]):
+                spec["ignore_ion_mobility"] = True
+            spec["mean inverse reduced ion mobility array"] = det_im[s:e]
+        if math.isfinite(faims_val):
+            spec["FAIMS compensation voltage"] = faims_val
+        spectra.append(spec)
+
+    skipped = int(payload["skipped"])
+    if combine_every > 1:
+        merged_data = []
+        buffer = []
+        for spec in spectra:
+            buffer.append(spec)
+            if len(buffer) == combine_every:
+                merged = _merge_spectra(buffer)
+                if len(merged["m/z array"]):
+                    merged_data.append(merged)
+                else:
+                    skipped += 1
+                buffer = []
+        if buffer:
+            logger.info("Combining %s leftover MS1 scans.", len(buffer))
+            merged = _merge_spectra(buffer)
+            if len(merged["m/z array"]):
+                merged_data.append(merged)
+            else:
+                skipped += 1
+        spectra = merged_data
+
+    ms1 = payload["ms1"]
+    ms1_rows = []
+    ms1_metadata = {}
+    if collect_ms1 or collect_ms2:
+        m_idx = ms1["scan_index"]
+        m_num = ms1["scan_number"]
+        m_rt = ms1["rt_sec"]
+        m_tot = ms1["total_intensity"]
+        m_faims = ms1["faims_cv"]
+        for i in range(int(m_idx.size)):
+            idx_val = int(m_idx[i])
+            rt_val = float(m_rt[i])
+            f_val = float(m_faims[i])
+            f_opt = f_val if math.isfinite(f_val) else None
+            if collect_ms2:
+                ms1_metadata[idx_val] = {
+                    "rt_sec": rt_val,
+                    "faims_cv": f_opt,
+                }
+            if collect_ms1:
+                ms1_rows.append(
+                    {
+                        "scan_index": idx_val,
+                        "scan_number": int(m_num[i]),
+                        "rt_sec": rt_val,
+                        "total_intensity": float(m_tot[i]),
+                        "faims_cv": f_opt,
+                        "ion_mobility_1_over_k0": None,
+                    }
+                )
+
+    source_count = int(payload["source_count"])
+    ms2_rows = payload["ms2_rows"]
+    return spectra, ms1_rows, ms2_rows, ms1_metadata, raw_store, source_count, skipped
+
+
 def ingest_mzml(args):
     """Read source spectra once and return MS1 data plus optional sidecars."""
-    from .utils import (
-        _extract_ms1_scan_id,
-        iter_ms1_and_ms2_metadata,
-        iter_ms1_spectra,
-    )
+    from . import utils
 
     combine_every = args["combine_every"]
     if not isinstance(combine_every, int) or combine_every <= 0:
@@ -346,148 +503,186 @@ def ingest_mzml(args):
     # Hybrid association needs MS2 metadata internally even though --write-ms2
     # remains a legacy diagnostic output option.
     collect_ms2 = bool(args.get("write_ms2")) or args.get("feature_mode") == "hybrid"
-    iterator = (
-        iter_ms1_and_ms2_metadata(args["file"])
-        if collect_ms2
-        else iter_ms1_spectra(args["file"])
+    collect_raw_ms1 = (
+        args.get("feature_mode") == "hybrid" or bool(args.get("_collect_raw_ms1"))
     )
-    data = []
-    ms1_rows = []
-    ms2_rows = []
-    buffer = []
-    skipped = 0
-    source_count = 0
-    ms2_count = 0
-    preceding_ms1 = None
-    ms1_by_native_id = {}
-    ms1_scan_ids = set()
-    ms1_metadata = {}
-    rt_min = args.get("rt_min_sec")
-    rt_max = args.get("rt_max_sec")
-    rt_bounded = rt_min is not None or rt_max is not None
-    rt_min = -math.inf if rt_min is None else rt_min
-    rt_max = math.inf if rt_max is None else rt_max
-    raw_builder = (
-        RawMS1StoreBuilder()
-        if args.get("feature_mode") == "hybrid" or args.get("_collect_raw_ms1")
-        else None
+    raw_dtype = str(args.get("raw_ms1_intensity_dtype", "float64"))
+    if raw_dtype not in ("float64", "float32"):
+        raise ValueError("raw_ms1_intensity_dtype must be 'float64' or 'float32'")
+
+    iter_fn = (
+        utils.iter_ms1_and_ms2_metadata if collect_ms2 else utils.iter_ms1_spectra
+    )
+    expected_name = (
+        "iter_ms1_and_ms2_metadata" if collect_ms2 else "iter_ms1_spectra"
     )
 
-    for spectrum_index, spectrum in enumerate(iterator):
-        ms_level = spectrum.get("ms level")
-        if ms_level == 2 and collect_ms2:
-            _append_ms2_rows(
+    used_native = False
+    if _can_use_native_mzml_reader(args["file"], iter_fn, expected_name):
+        try:
+            (
+                data,
+                ms1_rows,
                 ms2_rows,
-                spectrum,
-                ms2_count,
-                spectrum_index,
-                preceding_ms1,
+                ms1_metadata,
+                raw_store,
+                source_count,
+                skipped,
+            ) = _ingest_mzml_native(
                 args,
+                collect_ms1=collect_ms1,
+                collect_ms2=collect_ms2,
+                collect_raw_ms1=collect_raw_ms1,
+                raw_dtype=raw_dtype,
             )
-            ms2_count += 1
-            continue
-        if ms_level != 1:
-            continue
+            used_native = True
+        except NotImplementedError as exc:
+            logger.debug(
+                "Falling back to Pyteomics mzML reader for %s (%s)",
+                args["file"],
+                exc,
+            )
 
-        # Record source positions before filtering so MS2 precursor links stay stable.
-        fallback_index = source_count
-        source_count += 1
-        preceding_ms1 = fallback_index
-        native_id = spectrum.get("id")
-        if native_id is not None:
-            ms1_by_native_id[str(native_id)] = fallback_index
-        scan_info = _scan_info(spectrum)
-        rt_sec = retention_time_seconds(
-            scan_info["scan start time"], args.get("input_rt_unit", "seconds")
+    if not used_native:
+        iterator = iter_fn(args["file"])
+        data = []
+        ms1_rows = []
+        ms2_rows = []
+        buffer = []
+        skipped = 0
+        source_count = 0
+        ms2_count = 0
+        preceding_ms1 = None
+        ms1_by_native_id = {}
+        ms1_scan_ids = set()
+        ms1_metadata = {}
+        rt_min = args.get("rt_min_sec")
+        rt_max = args.get("rt_max_sec")
+        rt_bounded = rt_min is not None or rt_max is not None
+        rt_min = -math.inf if rt_min is None else rt_min
+        rt_max = math.inf if rt_max is None else rt_max
+        raw_builder = (
+            RawMS1StoreBuilder(intensity_dtype=raw_dtype)
+            if collect_raw_ms1
+            else None
         )
-        in_rt_window = not rt_bounded or rt_min <= rt_sec <= rt_max
-        if not in_rt_window and raw_builder is None:
-            continue
-        scan_number = _extract_ms1_scan_id(spectrum, fallback_index)
-        spectrum_faims = faims_value(spectrum)
-        if raw_builder is not None:
-            raw_builder.append(
-                spectrum["m/z array"],
-                spectrum["intensity array"],
-                source_scan_index=fallback_index,
-                scan_number=scan_number,
-                rt_sec=rt_sec,
-                faims_cv=spectrum_faims,
-            )
-        if not in_rt_window:
-            continue
-        if collect_ms2:
-            ms1_metadata[fallback_index] = {
-                "rt_sec": rt_sec,
-                "faims_cv": spectrum_faims,
-            }
-        if collect_ms1:
-            if scan_number in ms1_scan_ids:
-                raise ValueError(
-                    "Duplicate canonical MS1 scan_id %d" % scan_number
+
+        for spectrum_index, spectrum in enumerate(iterator):
+            ms_level = spectrum.get("ms level")
+            if ms_level == 2 and collect_ms2:
+                _append_ms2_rows(
+                    ms2_rows,
+                    spectrum,
+                    ms2_count,
+                    spectrum_index,
+                    preceding_ms1,
+                    args,
                 )
-            ms1_scan_ids.add(scan_number)
-            ms1_rows.append(
-                {
-                    "scan_index": fallback_index,
-                    "scan_number": scan_number,
+                ms2_count += 1
+                continue
+            if ms_level != 1:
+                continue
+
+            # Record source positions before filtering so MS2 precursor links stay stable.
+            fallback_index = source_count
+            source_count += 1
+            preceding_ms1 = fallback_index
+            native_id = spectrum.get("id")
+            if native_id is not None:
+                ms1_by_native_id[str(native_id)] = fallback_index
+            scan_info = _scan_info(spectrum)
+            rt_sec = retention_time_seconds(
+                scan_info["scan start time"], args.get("input_rt_unit", "seconds")
+            )
+            in_rt_window = not rt_bounded or rt_min <= rt_sec <= rt_max
+            if not in_rt_window and raw_builder is None:
+                continue
+            scan_number = utils._extract_ms1_scan_id(spectrum, fallback_index)
+            spectrum_faims = faims_value(spectrum)
+            if raw_builder is not None:
+                raw_builder.append(
+                    spectrum["m/z array"],
+                    spectrum["intensity array"],
+                    source_scan_index=fallback_index,
+                    scan_number=scan_number,
+                    rt_sec=rt_sec,
+                    faims_cv=spectrum_faims,
+                )
+            if not in_rt_window:
+                continue
+            if collect_ms2:
+                ms1_metadata[fallback_index] = {
                     "rt_sec": rt_sec,
-                    "total_intensity": float(
-                        spectrum.get(
-                            "total ion current",
-                            np.sum(spectrum.get("intensity array", [])),
-                        )
-                    ),
                     "faims_cv": spectrum_faims,
-                    "ion_mobility_1_over_k0": None,
                 }
+            if collect_ms1:
+                if scan_number in ms1_scan_ids:
+                    raise ValueError(
+                        "Duplicate canonical MS1 scan_id %d" % scan_number
+                    )
+                ms1_scan_ids.add(scan_number)
+                ms1_rows.append(
+                    {
+                        "scan_index": fallback_index,
+                        "scan_number": scan_number,
+                        "rt_sec": rt_sec,
+                        "total_intensity": float(
+                            spectrum.get(
+                                "total ion current",
+                                np.sum(spectrum.get("intensity array", [])),
+                            )
+                        ),
+                        "faims_cv": spectrum_faims,
+                        "ion_mobility_1_over_k0": None,
+                    }
+                )
+            spectrum["scan_index"] = fallback_index
+            spectrum["scan_number"] = scan_number
+            spectrum["scan_id"] = scan_number
+            spectrum["rt_sec"] = rt_sec
+            if "mean inverse reduced ion mobility array" not in spectrum:
+                spectrum["ignore_ion_mobility"] = True
+                spectrum["mean inverse reduced ion mobility array"] = np.zeros(
+                    len(spectrum["m/z array"])
+                )
+            _filter_and_sort_spectrum(
+                spectrum, args["mini"], args["minmz"], args["maxmz"]
             )
-        spectrum["scan_index"] = fallback_index
-        spectrum["scan_number"] = scan_number
-        spectrum["scan_id"] = scan_number
-        spectrum["rt_sec"] = rt_sec
-        if "mean inverse reduced ion mobility array" not in spectrum:
-            spectrum["ignore_ion_mobility"] = True
-            spectrum["mean inverse reduced ion mobility array"] = np.zeros(
-                len(spectrum["m/z array"])
-            )
-        _filter_and_sort_spectrum(
-            spectrum, args["mini"], args["minmz"], args["maxmz"]
-        )
-        if combine_every == 1:
-            if len(spectrum["m/z array"]):
-                data.append(spectrum)
-            else:
-                skipped += 1
-            continue
-        buffer.append(spectrum)
-        if len(buffer) == combine_every:
+            if combine_every == 1:
+                if len(spectrum["m/z array"]):
+                    data.append(spectrum)
+                else:
+                    skipped += 1
+                continue
+            buffer.append(spectrum)
+            if len(buffer) == combine_every:
+                merged = _merge_spectra(buffer)
+                if len(merged["m/z array"]):
+                    data.append(merged)
+                else:
+                    skipped += 1
+                buffer = []
+        if buffer:
+            logger.info("Combining %s leftover MS1 scans.", len(buffer))
             merged = _merge_spectra(buffer)
             if len(merged["m/z array"]):
                 data.append(merged)
             else:
                 skipped += 1
-            buffer = []
-    if buffer:
-        logger.info("Combining %s leftover MS1 scans.", len(buffer))
-        merged = _merge_spectra(buffer)
-        if len(merged["m/z array"]):
-            data.append(merged)
-        else:
-            skipped += 1
 
-    if collect_ms2:
-        _resolve_ms2_precursors(ms2_rows, ms1_by_native_id)
-        if rt_bounded:
-            ms2_rows = [
-                row for row in ms2_rows
-                if row["rt_sec"] is not None and rt_min <= row["rt_sec"] <= rt_max
-            ]
+        if collect_ms2:
+            _resolve_ms2_precursors(ms2_rows, ms1_by_native_id)
+            if rt_bounded:
+                ms2_rows = [
+                    row for row in ms2_rows
+                    if row["rt_sec"] is not None and rt_min <= row["rt_sec"] <= rt_max
+                ]
+        raw_store = None if raw_builder is None else raw_builder.finalize()
+
     logger.info("Number of MS1 scans: %d", len(data))
     logger.info("Number of skipped MS1 scans: %d", skipped)
     if source_count == 0 or not data:
         raise ValueError("No usable MS1 scans remain after input filtering.")
-    raw_store = None if raw_builder is None else raw_builder.finalize()
     raw_cache = args.get("raw_ms1_cache_dir")
     if raw_store is not None and raw_cache:
         from pathlib import Path
@@ -496,7 +691,10 @@ def ingest_mzml(args):
         if cache_path.exists():
             try:
                 cached = load_raw_ms1_cache(
-                    cache_path, args["file"], mmap=True
+                    cache_path,
+                    args["file"],
+                    mmap=True,
+                    expected_intensity_dtype=raw_dtype,
                 )
             except IncompatibleRawMS1CacheError:
                 if cache_path.is_symlink() or cache_path.is_file():
@@ -505,7 +703,10 @@ def ingest_mzml(args):
                     shutil.rmtree(cache_path)
                 save_raw_ms1_cache(raw_store, cache_path, args["file"])
                 cached = load_raw_ms1_cache(
-                    cache_path, args["file"], mmap=True
+                    cache_path,
+                    args["file"],
+                    mmap=True,
+                    expected_intensity_dtype=raw_dtype,
                 )
                 logger.info(
                     "Replaced incompatible raw MS1 cache: %s", cache_path
@@ -519,7 +720,12 @@ def ingest_mzml(args):
             logger.info("Validated and mapped existing raw MS1 cache: %s", cache_path)
         else:
             save_raw_ms1_cache(raw_store, cache_path, args["file"])
-            raw_store = load_raw_ms1_cache(cache_path, args["file"], mmap=True)
+            raw_store = load_raw_ms1_cache(
+                cache_path,
+                args["file"],
+                mmap=True,
+                expected_intensity_dtype=raw_dtype,
+            )
             logger.info(
                 "Published raw MS1 cache: %s (%d scans, %d points, %d bytes in arrays)",
                 cache_path,

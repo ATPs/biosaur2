@@ -1,6 +1,7 @@
 *.egg-info
 **/__pycache__
 build
+rust/target
 biosaur2/*.so
 biosaur2/cutils.c
 dev/test

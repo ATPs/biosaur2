@@ -245,10 +245,10 @@ class DuckDBOutputManager:
     def _staging_path(self):
         if self.database_mode:
             return _temporary_neighbor(self._database_target())
-        workspace = self.args.get("_cache_workspace")
-        if not workspace:
+        temp_root = self.args.get("_temp_dir") or self.args.get("_cache_workspace")
+        if not temp_root:
             return _temporary_neighbor(Path(str(self.prefix) + ".staging.duckdb"))
-        directory = Path(workspace) / "output_staging"
+        directory = Path(temp_root) / "output_staging"
         directory.mkdir(parents=True, exist_ok=True)
         return _temporary_neighbor(
             directory / (input_stem(self.args["file"]) + ".staging.duckdb")
@@ -265,6 +265,13 @@ class DuckDBOutputManager:
         # DuckDB can reuse a process-wide database instance whose prior
         # connection setting overrides ``connect(config=...)``.
         self.connection.execute("SET threads TO %d" % self.duckdb_threads)
+        temp_root = self.args.get("_temp_dir") or self.args.get("_cache_workspace")
+        if temp_root:
+            spill_dir = Path(temp_root) / "duckdb_tmp"
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            self.connection.execute(
+                "SET temp_directory = %s" % _quoted_sql_string(str(spill_dir))
+            )
         for table_name in self.table_names:
             registration = "_schema_" + table_name
             empty = pa.Table.from_batches(

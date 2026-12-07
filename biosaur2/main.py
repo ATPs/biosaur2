@@ -9,6 +9,12 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binom
 
+from ._native_backend import get_native_module
+from .compact_hills import (
+    compact_hills_from_native,
+    ensure_legacy_fast_dicts,
+    has_csr_bin_index,
+)
 from .cutils import get_initial_isotopes, checking_cos_correlation_for_carbon, detect_hills, process_hills
 from .parallel import balanced_ranges, run_process_tasks
 from .calibration import fit_mass_calibration
@@ -240,52 +246,79 @@ def _detect_final_residual_strict(
         )
         mz_step = float(detector_args["htol"]) * 1e-6 * max_mz
         hills_started = time.monotonic()
-        hills, _mass_diff = detect_hills(
-            group,
-            detector_args,
-            mz_step,
-            0.0,
-            md_correction_int=md_correction_int,
-        )
-        hills_seconds = time.monotonic() - hills_started
-        if not len(hills.get("hills_idx_array", ())):
-            logger.debug(
-                "Hybrid final residual detector group complete: faims=%s "
-                "calibration_sec=%.3f detect_hills_sec=%.3f runtime_sec=%.3f "
-                "reason=no_hills",
-                faims_cv, calibration_seconds, hills_seconds,
-                time.monotonic() - group_started,
+        native = get_native_module()
+        if native is not None:
+            raw_hills = native.detect_and_process_hills_native(
+                group,
+                float(detector_args["htol"]),
+                float(mz_step),
+                0.0,
+                int(md_correction_int),
+                int(detector_args["minlh"]),
+                float(detector_args["hvf"]),
+                int(next_hill_id),
+                max(1, int(detector_args.get("nprocs", 1) or 1)),
             )
-            continue
-        feature_started = time.monotonic()
-        hills = split_peaks_multi(hills, group, detector_args)
-        if "hills_idx_array_unique" in hills and not len(
-            hills["hills_idx_array_unique"]
-        ):
-            logger.debug(
-                "Hybrid final residual detector group complete: faims=%s "
-                "calibration_sec=%.3f detect_hills_sec=%.3f runtime_sec=%.3f "
-                "reason=no_split_hills",
-                faims_cv, calibration_seconds, hills_seconds,
-                time.monotonic() - group_started,
+            hills = compact_hills_from_native(raw_hills)
+            next_hill_id = int(hills["_next_hill_id"])
+            hills_seconds = time.monotonic() - hills_started
+            feature_started = time.monotonic()
+            if not len(hills.get("hills_idx_array_unique", ())):
+                logger.debug(
+                    "Hybrid final residual detector group complete: faims=%s "
+                    "calibration_sec=%.3f detect_hills_sec=%.3f runtime_sec=%.3f "
+                    "reason=no_processed_hills",
+                    faims_cv, calibration_seconds, hills_seconds,
+                    time.monotonic() - group_started,
+                )
+                continue
+        else:
+            hills, _mass_diff = detect_hills(
+                group,
+                detector_args,
+                mz_step,
+                0.0,
+                md_correction_int=md_correction_int,
             )
-            continue
-        hills = process_hills(
-            hills, group, mz_step, 0.0, detector_args
-        )
-        if not len(hills.get("hills_idx_array_unique", ())):
-            logger.debug(
-                "Hybrid final residual detector group complete: faims=%s "
-                "calibration_sec=%.3f detect_hills_sec=%.3f process_sec=%.3f "
-                "runtime_sec=%.3f reason=no_processed_hills",
-                faims_cv, calibration_seconds, hills_seconds,
-                time.monotonic() - feature_started,
-                time.monotonic() - group_started,
+            hills_seconds = time.monotonic() - hills_started
+            if not len(hills.get("hills_idx_array", ())):
+                logger.debug(
+                    "Hybrid final residual detector group complete: faims=%s "
+                    "calibration_sec=%.3f detect_hills_sec=%.3f runtime_sec=%.3f "
+                    "reason=no_hills",
+                    faims_cv, calibration_seconds, hills_seconds,
+                    time.monotonic() - group_started,
+                )
+                continue
+            feature_started = time.monotonic()
+            hills = split_peaks_multi(hills, group, detector_args)
+            if "hills_idx_array_unique" in hills and not len(
+                hills["hills_idx_array_unique"]
+            ):
+                logger.debug(
+                    "Hybrid final residual detector group complete: faims=%s "
+                    "calibration_sec=%.3f detect_hills_sec=%.3f runtime_sec=%.3f "
+                    "reason=no_split_hills",
+                    faims_cv, calibration_seconds, hills_seconds,
+                    time.monotonic() - group_started,
+                )
+                continue
+            hills = process_hills(
+                hills, group, mz_step, 0.0, detector_args
             )
-            continue
-        next_hill_id = assign_deterministic_hill_ids(
-            hills, next_hill_id
-        )
+            if not len(hills.get("hills_idx_array_unique", ())):
+                logger.debug(
+                    "Hybrid final residual detector group complete: faims=%s "
+                    "calibration_sec=%.3f detect_hills_sec=%.3f process_sec=%.3f "
+                    "runtime_sec=%.3f reason=no_processed_hills",
+                    faims_cv, calibration_seconds, hills_seconds,
+                    time.monotonic() - feature_started,
+                    time.monotonic() - group_started,
+                )
+                continue
+            next_hill_id = assign_deterministic_hill_ids(
+                hills, next_hill_id
+            )
         _ready, _hill_map, next_feature_id, candidates = (
             process_features_iteration(
                 hills,
@@ -371,7 +404,7 @@ def _generate_initial_isotope_candidates(
         int_arr_norm = int_arr / int_arr.sum()
         a[i] = (int_arr_norm, max_pos)
 
-    n_procs = args['nprocs']
+    n_procs = max(1, int(args.get('nprocs', 1) or 1))
 
     md_correction = args['md_correction']
     if md_correction == 'Orbi':
@@ -384,6 +417,50 @@ def _generate_initial_isotope_candidates(
         logger.warning('md_correction parameter MUST BE Orbi,Tof or ICR. Using Orbi now')
         md_correction_int = 1
 
+    native = get_native_module()
+    if native is not None and has_csr_bin_index(hills_dict):
+        n_avg_rows = len(a)
+        avg_int_arr = np.empty((n_avg_rows, 10), dtype=np.float64)
+        avg_max_arr = np.empty(n_avg_rows, dtype=np.int32)
+        for row_idx in range(n_avg_rows):
+            int_arr_norm, max_pos = a[row_idx * 100]
+            avg_int_arr[row_idx] = int_arr_norm
+            avg_max_arr[row_idx] = int(max_pos)
+        use_im = float(paseftol) > 0 and 'hills_im_median' in hills_dict and '_im_bin_offsets' in hills_dict
+        ready = native.get_initial_isotopes_native(
+            np.asarray(hills_dict['hills_idx_array_unique'], dtype=np.int64),
+            np.asarray(hills_dict['hills_mz_median'], dtype=np.float32),
+            np.asarray(hills_dict['hills_lengths'], dtype=np.int32),
+            np.asarray(hills_dict['hills_intensity_apex'], dtype=np.float64),
+            np.asarray(hills_dict['hill_sqrt_of_i'], dtype=np.float64),
+            np.asarray(hills_dict['_csr_scan_first'], dtype=np.int32),
+            np.asarray(hills_dict['_csr_scan_last'], dtype=np.int32),
+            np.asarray(hills_dict['_csr_offsets'], dtype=np.int64),
+            np.asarray(hills_dict['_csr_scans'], dtype=np.int32),
+            np.asarray(hills_dict['_csr_intensity'], dtype=np.float64),
+            int(hills_dict['_mz_bin_min']),
+            np.asarray(hills_dict['_mz_bin_offsets'], dtype=np.int64),
+            np.asarray(hills_dict['_mz_bin_hills'], dtype=np.int32),
+            avg_int_arr,
+            avg_max_arr,
+            float(isotopes_mass_accuracy),
+            int(min_charge),
+            int(max_charge),
+            float(mz_step),
+            float(paseftol),
+            None if faims_val is None else float(faims_val),
+            float(ivf),
+            int(md_correction_int),
+            np.asarray(hills_dict['hills_im_median'], dtype=np.float32) if use_im else None,
+            int(hills_dict['_im_bin_min']) if use_im else 0,
+            np.asarray(hills_dict['_im_bin_offsets'], dtype=np.int64) if use_im else None,
+            np.asarray(hills_dict['_im_bin_hills'], dtype=np.int32) if use_im else None,
+            n_procs,
+        )
+        logger.info('Number of potential isotope clusters: %d', len(ready))
+        return ready
+
+    ensure_legacy_fast_dicts(hills_dict)
     ready = []
     sorted_idx_full = [
         idx_1
@@ -509,6 +586,34 @@ def _calibrate_and_filter_isotope_candidates(ready, faims_val, args, rejected_si
     logger.info('Average mass std between monoisotopic and first 13C isotope: %.3f ppm', isotopes_mass_error_map[1][1])
 
     logger.debug(isotopes_mass_error_map)
+    native = get_native_module()
+    if native is not None and ready:
+        max_ord = max(isotopes_mass_error_map) if isotopes_mass_error_map else 9
+        shifts_arr = np.zeros(max_ord + 1, dtype=np.float64)
+        sigmas_arr = np.zeros(max_ord + 1, dtype=np.float64)
+        for ordinal, values in isotopes_mass_error_map.items():
+            shifts_arr[int(ordinal)] = float(values[0])
+            sigmas_arr[int(ordinal)] = float(values[1])
+        outcomes = native.filter_isotope_candidates_native(ready, shifts_arr, sigmas_arr)
+        write_index = 0
+        for candidate, outcome in zip(ready, outcomes):
+            if outcome is not None:
+                keep, cos_val = outcome
+                candidate['cos_cor_isotopes'] = cos_val
+                candidate['isotopes'] = list(candidate['isotopes'][:keep])
+                candidate['nIsotopes'] = keep + 1
+                theor, exp = candidate['intensity_array_for_cos_corr']
+                candidate['intensity_array_for_cos_corr'] = [
+                    theor[:keep + 1], exp[:keep + 1]
+                ]
+                ready[write_index] = candidate
+                write_index += 1
+            elif rejected_sink is not None:
+                rejected_sink.append(candidate)
+        del ready[write_index:]
+        logger.info('Number of potential isotope clusters after smart mass accuracy for isotopes: %d', len(ready))
+        return ready
+
     workers = int(args.get('nprocs', 1))
     if (
         args.get('_parallel_final_residual_candidates', False)
@@ -848,7 +953,10 @@ def _prepare_mzml_processing(
             strict_stage_cache, input_file_path, strict_stage_cache_args
         )
         raw_store = load_raw_ms1_cache(
-            args['raw_ms1_cache_dir'], input_file_path, mmap=True
+            args['raw_ms1_cache_dir'],
+            input_file_path,
+            mmap=True,
+            expected_intensity_dtype=args.get('raw_ms1_intensity_dtype', 'float64'),
         )
         _debug_stage_complete(
             'load_strict_stage_cache',
@@ -1069,31 +1177,64 @@ def _process_mzml_faims_contexts(
         hills_started = _debug_stage_start(
             'detect_hills', faims=faims_val, spectra=len(data_for_analyse_tmp)
         )
-        hills_dict, total_mass_diff = detect_hills(data_for_analyse_tmp, args, mz_step, paseftol, md_correction_int=md_correction_int)
-        _debug_stage_complete(
-            'detect_hills',
-            hills_started,
-            hill_count=len(set(hills_dict['hills_idx_array'])),
-        )
+        native = get_native_module()
+        if native is not None:
+            raw_hills = native.detect_and_process_hills_native(
+                data_for_analyse_tmp,
+                float(args['htol']),
+                float(mz_step),
+                float(paseftol),
+                int(md_correction_int),
+                int(args['minlh']),
+                float(args['hvf']),
+                int(next_hill_idx),
+                max(1, int(args.get('nprocs', 1) or 1)),
+            )
+            hills_dict = compact_hills_from_native(raw_hills)
+            pre_split_count = int(hills_dict['_pre_split_hill_count'])
+            next_hill_idx = int(hills_dict['_next_hill_id'])
+            final_hill_count = len(hills_dict['hills_idx_array_unique'])
+            _debug_stage_complete(
+                'detect_hills',
+                hills_started,
+                hill_count=pre_split_count,
+            )
+            logger.info('Detected number of hills before splitting: %d', pre_split_count)
+            logger.info('Starting hills processing')
+            _debug_stage_complete(
+                'split_and_process_hills',
+                hills_started,
+                hill_count=final_hill_count,
+            )
+            logger.info('Detected number of hills: %d', final_hill_count)
+        else:
+            hills_dict, total_mass_diff = detect_hills(data_for_analyse_tmp, args, mz_step, paseftol, md_correction_int=md_correction_int)
+            pre_split_count = len(set(hills_dict['hills_idx_array']))
+            _debug_stage_complete(
+                'detect_hills',
+                hills_started,
+                hill_count=pre_split_count,
+            )
 
-        logger.info('Detected number of hills before splitting: %d', len(set(hills_dict['hills_idx_array'])))
+            logger.info('Detected number of hills before splitting: %d', pre_split_count)
 
-        hill_processing_started = _debug_stage_start(
-            'split_and_process_hills', faims=faims_val
-        )
-        hills_dict = split_peaks_multi(hills_dict, data_for_analyse_tmp, args)
-        logger.info('Starting hills processing')
-        hills_dict = process_hills(hills_dict, data_for_analyse_tmp, mz_step, paseftol, args)
-        next_hill_idx = assign_deterministic_hill_ids(
-            hills_dict, next_hill_idx
-        )
-        _debug_stage_complete(
-            'split_and_process_hills',
-            hill_processing_started,
-            hill_count=len(set(hills_dict['hills_idx_array'])),
-        )
+            hill_processing_started = _debug_stage_start(
+                'split_and_process_hills', faims=faims_val
+            )
+            hills_dict = split_peaks_multi(hills_dict, data_for_analyse_tmp, args)
+            logger.info('Starting hills processing')
+            hills_dict = process_hills(hills_dict, data_for_analyse_tmp, mz_step, paseftol, args)
+            next_hill_idx = assign_deterministic_hill_ids(
+                hills_dict, next_hill_idx
+            )
+            final_hill_count = len(hills_dict.get('hills_idx_array_unique', ()))
+            _debug_stage_complete(
+                'split_and_process_hills',
+                hill_processing_started,
+                hill_count=final_hill_count,
+            )
 
-        logger.info('Detected number of hills: %d', len(set(hills_dict['hills_idx_array'])))
+            logger.info('Detected number of hills: %d', final_hill_count)
         if stop_after_hills:
             if args['write_hills']:
                 hills_features = utils.iter_hills_extra(
@@ -1123,7 +1264,7 @@ def _process_mzml_faims_contexts(
 
         direct_competitors = []
         feature_detection_started = _debug_stage_start(
-            'process_features', faims=faims_val, hill_count=len(set(hills_dict['hills_idx_array']))
+            'process_features', faims=faims_val, hill_count=final_hill_count
         )
         _, hill_to_feature_idx, next_feature_idx, ready_final = process_features_iteration(
             hills_dict,

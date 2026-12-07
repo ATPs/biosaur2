@@ -18,7 +18,7 @@ import traceback
 from .output import input_stem
 from .output import planned_output_paths
 from .identifications import PSM_COLUMN_OPTIONS
-from .cache_runtime import CacheWorkspace, default_cache_dir
+from .cache_runtime import CacheWorkspace, TempWorkspace, default_cache_dir
 from .duckdb_output import DuckDBOutputManager, uses_duckdb
 from .legacy_output import CompactOutputManager
 from .parallel import (
@@ -169,7 +169,11 @@ def _advanced_help(show_all, text):
 
 
 def _option_was_supplied(*spellings):
-    return any(value in sys.argv[1:] for value in spellings)
+    for value in sys.argv[1:]:
+        for spelling in spellings:
+            if value == spelling or value.startswith(spelling + '='):
+                return True
+    return False
 
 
 def _is_hills_input(filename):
@@ -287,7 +291,7 @@ def _run_args_for_file(args, filename, multiple_inputs, allocated_workers=None):
     cache_workspace = args.get("_cache_workspace")
     if run_args.get("feature_mode") == "hybrid" and cache_workspace:
         cache_paths = CacheWorkspace(
-            root=Path(args["cache_dir"]).resolve(),
+            root=Path(args.get("_cache_root") or args["cache_dir"]).resolve(),
             workspace=Path(cache_workspace),
             keep=bool(args.get("keep_cache")),
         ).paths_for(filename)
@@ -474,6 +478,44 @@ Advanced output notes:
   Feature rtStart, rtApex and rtEnd are minutes; Hybrid rt_*_sec and MS2 RT are
   seconds. Parquet defaults to DuckDB V2, ZSTD level 6 and compact numeric
   types. Diagnostic hills, MS1, MS2 and extra feature columns are opt-in.
+
+Native Rust engine, parallelism & memory model:
+  When compiled with the bundled Rust extension (biosaur2._native), Biosaur2
+  executes the CPU-intensive pipeline stages in multi-threaded Rayon kernels
+  over shared memory instead of spawning Python worker processes that duplicate
+  large arrays across fork():
+    - Streaming gzip/mzML/Numpress decoding and CSR RawMS1Store construction
+    - Hill detection, valley peak splitting, summary stats, and flat CSR bins
+    - Isotope envelope clustering, deterministic greedy conflict selection
+    - Strict-feature residual ownership commitment into ResidualMS1Ledger
+    - Generic MS2 target/decoy strict association and local NNLS recovery
+    - Strict feature area/apex/baseline quantification
+
+  Scaling --workers:
+    A single run scales cleanly to 20-40 threads with deterministic results
+    independent of --workers. Rayon pools are scoped per call and join all
+    worker threads before returning to Python so DuckDB, OpenMS rescue, and
+    multi-file process orchestration never suffer thread oversubscription or
+    unsafe post-thread fork(). Multiple files share --workers adaptively.
+
+  Portable static linking & Cython fallback:
+    The Rust extension uses pure-Rust crates (flate2/miniz_oxide, base64,
+    rayon, pyo3), links with -static-libgcc -Wl,--as-needed, avoids external
+    shared libraries (libz, libstdc++, libomp) and embeds zero absolute RPATHs
+    (dynamic deps are limited to core OS libc/libm/libgcc_s). Release
+    manylinux_2_28 wheels run portably across RHEL 8, RHEL 9 and RHEL 10.
+    Set BIOSAUR2_DISABLE_RUST=1 in the environment to force the reference
+    Python/Cython fallback for diagnostics or comparison.
+
+  Temporary storage & raw-MS1 precision:
+    --temp-dir (default ".") creates a hidden per-run scratch subdirectory
+    (.biosaur2-tmp-*) and removes it on exit. It hosts DuckDB staging/spill
+    files, OpenMS FFI scratch files, and (when --cache-dir is not explicitly
+    passed and --keep-cache is off) the temporary raw-MS1 workspace. Point
+    --temp-dir to a fast local NVMe SSD (e.g. /fastIO) on HPC servers.
+    --raw-ms1-intensity-dtype float32 halves raw-MS1 intensity RAM and cache
+    disk usage (~7 significant digits) while keeping trace accumulation, NNLS
+    deconvolution, and the residual ownership ledger in float64.
         '''
     parser = argparse.ArgumentParser(
         description=(
@@ -537,11 +579,35 @@ Advanced output notes:
     parser.add_argument(
         '--workers',
         help=(
-            'total CPU worker-process budget; multiple files share this budget '
-            'with a target of about four workers per active run'
+            'total CPU worker budget (shared-memory Rust/Rayon threads within '
+            'a run, plus process slots across multiple files; scales cleanly '
+            'to 20-40 cores with deterministic results)'
         ),
         default=4,
         type=_positive_integer,
+    )
+    parser.add_argument(
+        '--temp-dir',
+        default='.',
+        help=(
+            'root directory for self-cleaning per-run temporary files, DuckDB '
+            'staging/spill, OpenMS rescue scratch, and (unless --cache-dir or '
+            '--keep-cache is set) temporary raw-MS1 workspaces; point to a '
+            'local NVMe SSD on HPC servers'
+        ),
+    )
+    parser.add_argument(
+        '--raw-ms1-intensity-dtype',
+        choices=('float64', 'float32'),
+        default='float64',
+        help=_advanced_help(
+            show_all,
+            'storage dtype for the raw MS1 intensity array in Hybrid mode: '
+            'float64 preserves exact double-precision intensities; float32 '
+            'halves raw-MS1 intensity RAM and cache disk size (~7 significant '
+            'digits) while trace accumulation, NNLS deconvolution, and '
+            'residual ownership remain float64',
+        ),
     )
     parser.add_argument(
         '--continue-on-error',
@@ -786,6 +852,11 @@ def _run_rescue(arguments):
     parser.add_argument('--psm-q-value-max', type=float, default=0.01, help='maximum PSM q-value eligible for rescue')
     parser.add_argument('--FeatureFinderIdentification-path', '--feature-finder-identification-path', dest='feature_finder_identification_path', default='FeatureFinderIdentification', help='FeatureFinderIdentification executable path or PATH command')
     parser.add_argument('--workers', type=_positive_integer, default=4, help='OpenMS worker threads')
+    parser.add_argument(
+        '--temp-dir',
+        default='.',
+        help='root directory for self-cleaning temporary OpenMS rescue scratch files',
+    )
     _add_log_level_argument(parser)
     args = vars(parser.parse_args(arguments))
     if not math.isfinite(args['psm_q_value_max']) or not 0 <= args['psm_q_value_max'] <= 1:
@@ -793,16 +864,22 @@ def _run_rescue(arguments):
     _configure_logging(args['log_level'])
     from .openms_ffi import rescue_completed_output
 
+    temp_workspace = None
     try:
+        temp_workspace = TempWorkspace.create(args['temp_dir'])
         summary = rescue_completed_output(
             source=args['file'], output=args['output'],
             q_value_max=args['psm_q_value_max'],
             executable_path=args['feature_finder_identification_path'],
             workers=args['workers'],
+            temp_dir=str(temp_workspace.workspace),
         )
     except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).error('FeatureFinderIdentification rescue failed: %s', exc)
         return 1
+    finally:
+        if temp_workspace is not None:
+            temp_workspace.cleanup()
     logging.getLogger(__name__).info('FeatureFinderIdentification rescue: %s', summary)
     return 0
 
@@ -933,22 +1010,33 @@ def _run_with_parser(parser):
         logger.info('Using one worker on Windows.')
         args['workers'] = 1
 
+    temp_workspace = TempWorkspace.create(args['temp_dir'])
+    args['_temp_dir'] = str(temp_workspace.workspace)
+    logger.debug('Temporary workspace: %s (root=%s)', temp_workspace.workspace, temp_workspace.root)
+
     cache_workspace = None
-    if args['feature_mode'] == 'hybrid':
-        cache_workspace = CacheWorkspace.create(
-            args['cache_dir'], keep=args['keep_cache']
-        )
-        args['_cache_workspace'] = str(cache_workspace.workspace)
-        logger.info(
-            'Hybrid cache workspace: %s (%s)',
-            cache_workspace.workspace,
-            'retained' if cache_workspace.keep else 'temporary',
-        )
     try:
+        if args['feature_mode'] == 'hybrid':
+            explicit_cache = _option_was_supplied('--cache-dir', '--cache_dir')
+            if not explicit_cache and not args['keep_cache']:
+                cache_root = temp_workspace.workspace / 'cache'
+            else:
+                cache_root = args['cache_dir']
+            cache_workspace = CacheWorkspace.create(
+                cache_root, keep=args['keep_cache']
+            )
+            args['_cache_root'] = str(cache_workspace.root)
+            args['_cache_workspace'] = str(cache_workspace.workspace)
+            logger.info(
+                'Hybrid cache workspace: %s (%s)',
+                cache_workspace.workspace,
+                'retained' if cache_workspace.keep else 'temporary',
+            )
         _execute_inputs(args, parser, logger)
     finally:
         if cache_workspace is not None:
             cache_workspace.cleanup()
+        temp_workspace.cleanup()
 
 
 def run():

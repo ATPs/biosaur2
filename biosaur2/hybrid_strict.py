@@ -6,11 +6,14 @@ from collections import Counter
 from bisect import bisect_left, bisect_right
 import math
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Mapping
 
 import numpy as np
 
+from ._native_backend import get_native_module
+from .compact_hills import ensure_csr_hills, has_csr_hills
 from .hybrid_assays import (
     DirectAssay,
     DirectRunCalibration,
@@ -53,6 +56,10 @@ def _final_strict_feature_rows(strict_contexts, args):
 
     contexts = tuple(context for context in strict_contexts if context["candidates"])
     total_candidates = sum(len(context["candidates"]) for context in contexts)
+    if get_native_module() is not None and all(
+        has_csr_hills(context["hills"]) for context in contexts
+    ):
+        return _final_strict_feature_row_task(contexts, args)
     workers = min(int(args.get("nprocs", 1)), total_candidates)
     if workers <= 1:
         return _final_strict_feature_row_task(contexts, args)
@@ -97,6 +104,35 @@ def _strict_feature_records(strict_contexts):
     for context in strict_contexts:
         hills = context["hills"]
         rt = context["rt_by_local"]
+        has_fast = (
+            "_csr_scan_first" in hills
+            and "_csr_scan_last" in hills
+            and isinstance(hills.get("hills_scan_apex"), np.ndarray)
+        )
+        if has_fast:
+            scan_first = hills["_csr_scan_first"]
+            scan_last = hills["_csr_scan_last"]
+            scan_apex = hills["hills_scan_apex"]
+            spectra = context["spectra"]
+            faims_cv = context["faims_cv"]
+            for candidate in context["candidates"]:
+                mono = int(candidate["monoisotope idx"])
+                records.append(
+                    {
+                        "feature_id": int(candidate["feature_idx"]),
+                        "candidate": candidate,
+                        "hills": hills,
+                        "rt_by_local": rt,
+                        "spectra": spectra,
+                        "faims_cv": faims_cv,
+                        "mz": float(candidate["hill_mz_1"]),
+                        "charge": int(candidate["charge"]),
+                        "rt_start": float(rt[int(scan_first[mono])]),
+                        "rt_apex": float(rt[int(scan_apex[mono])]),
+                        "rt_end": float(rt[int(scan_last[mono])]),
+                    }
+                )
+            continue
         for candidate in context["candidates"]:
             mono = int(candidate["monoisotope idx"])
             scans = hills["hills_scan_lists"][mono]
@@ -225,24 +261,101 @@ def _build_strict_observed_footprint_artifact(store, records, directory, worker_
 
 
 def _remove_strict_footprint_artifacts(directory):
-    path = Path(directory)
-    for artifact in path.iterdir():
-        artifact.unlink()
-    path.rmdir()
+    shutil.rmtree(directory, ignore_errors=True)
 
 
-def _allocate_strict_feature_population(ledger, strict_records, workers=1):
+def _allocate_strict_feature_population(ledger, strict_records, workers=1, temp_dir=None):
     """Register accepted strict ownership before targeted residual searches."""
 
     statuses = Counter()
     failed_feature_ids = []
     records = tuple(sorted(strict_records, key=lambda record: int(record["feature_id"])))
+    native = get_native_module()
+    if (
+        native is not None
+        and records
+        and ledger.store.intensity.dtype in (np.float64, np.float32)
+        and all(
+            has_csr_hills(record["hills"])
+            and all(
+                ("strict", int(record["feature_id"])) not in ledger._allocations
+                for _ in (0,)
+            )
+            for record in records
+        )
+    ):
+        ctx_id_to_idx = {}
+        contexts_csr = []
+        feature_specs = []
+        for record in records:
+            hills = record["hills"]
+            spectra = record["spectra"]
+            key = (id(hills), id(spectra))
+            ctx_idx = ctx_id_to_idx.get(key)
+            if ctx_idx is None:
+                ctx_idx = len(contexts_csr)
+                ctx_id_to_idx[key] = ctx_idx
+                csr = ensure_csr_hills(hills)
+                local_to_source = np.fromiter(
+                    (
+                        -1 if spec.get("scan_index") is None else int(spec["scan_index"])
+                        for spec in spectra
+                    ),
+                    dtype=np.int32,
+                    count=len(spectra),
+                )
+                contexts_csr.append(
+                    (
+                        np.asarray(csr["offsets"], dtype=np.int64),
+                        np.asarray(csr["scans"], dtype=np.int32),
+                        np.asarray(csr["mz"], dtype=np.float64),
+                        np.asarray(csr["intensity"], dtype=np.float64),
+                        local_to_source,
+                    )
+                )
+            cand = record["candidate"]
+            hill_indices = [int(cand["monoisotope idx"])] + [
+                int(val["isotope_idx"]) for val in cand["isotopes"]
+            ]
+            feature_specs.append((int(record["feature_id"]), ctx_idx, hill_indices))
+
+        status_counts, accepted_ids, failed_ids, new_claimed_count = (
+            native.allocate_strict_population_native(
+                np.asarray(ledger.store.offsets, dtype=np.int64),
+                np.asarray(ledger.store.mz, dtype=np.float64),
+                ledger.store.intensity,
+                np.asarray(ledger.store.source_scan_index, dtype=np.int32),
+                ledger._claimed,
+                int(ledger._claimed_point_count),
+                not bool(ledger.allocation_count),
+                float(ledger.tolerance),
+                0.01,
+                contexts_csr,
+                feature_specs,
+                max(1, int(workers)),
+            )
+        )
+        ledger._claimed_point_count = int(new_claimed_count)
+        for fid in accepted_ids:
+            ledger._allocations[("strict", int(fid))] = None
+        return {
+            "status_counts": dict(sorted(status_counts.items())),
+            "accepted_feature_count": int(status_counts.get("accepted", 0)),
+            "failed_feature_count": len(failed_ids),
+            "failed_feature_ids": list(failed_ids),
+        }
+
     # Initial strict features originate from a conflict-free detector population,
     # so their raw-point mappings can be prepared concurrently. Residual strict
     # candidates may overlap already claimed points and retain the serial path.
     if int(workers) > 1 and len(records) > 1 and not ledger.allocation_count:
         ranges = balanced_ranges(len(records), int(workers))
-        artifact_directory = tempfile.mkdtemp(prefix=".strict-footprints-")
+        if temp_dir is not None:
+            Path(temp_dir).mkdir(parents=True, exist_ok=True)
+        artifact_directory = tempfile.mkdtemp(
+            prefix=".strict-footprints-",
+            dir=None if temp_dir is None else str(temp_dir),
+        )
         try:
             artifacts = run_process_tasks(
                 _build_strict_observed_footprint_artifact,
@@ -255,38 +368,45 @@ def _allocate_strict_feature_population(ledger, strict_records, workers=1):
                 metadata = np.load(paths["meta"], mmap_mode="r")
                 point_indices = np.load(paths["indices"], mmap_mode="r")
                 intensities = np.load(paths["intensities"], mmap_mode="r")
-                for record, entry in zip(records[start:end], metadata):
-                    feature_id = int(record["feature_id"])
-                    if feature_id != int(entry["feature_id"]):
-                        raise ValueError("strict footprint feature order mismatch")
-                    try:
-                        if bool(entry["valid"]):
-                            status = entry["status"].decode("ascii")
-                            result = ledger.commit_observed_point_arrays(
-                                ("strict", feature_id),
-                                status,
-                                float(entry["requested"]),
-                                point_indices[int(entry["start"]):int(entry["end"])],
-                                intensities[int(entry["start"]):int(entry["end"])],
-                            )
-                            if result.status == "raw_point_overallocation":
+                try:
+                    for record, entry in zip(records[start:end], metadata):
+                        feature_id = int(record["feature_id"])
+                        if feature_id != int(entry["feature_id"]):
+                            raise ValueError("strict footprint feature order mismatch")
+                        try:
+                            if bool(entry["valid"]):
+                                status = entry["status"].decode("ascii")
+                                result = ledger.commit_observed_point_arrays(
+                                    ("strict", feature_id),
+                                    status,
+                                    float(entry["requested"]),
+                                    point_indices[int(entry["start"]):int(entry["end"])],
+                                    intensities[int(entry["start"]):int(entry["end"])],
+                                )
+                                if result.status == "raw_point_overallocation":
+                                    result = ledger.allocate_observed_points(
+                                        ("strict", feature_id),
+                                        _strict_feature_observed_contributions(record),
+                                    )
+                            else:
                                 result = ledger.allocate_observed_points(
                                     ("strict", feature_id),
                                     _strict_feature_observed_contributions(record),
                                 )
-                        else:
-                            result = ledger.allocate_observed_points(
-                                ("strict", feature_id),
-                                _strict_feature_observed_contributions(record),
-                            )
-                        status = result.status
-                        if status == "accepted":
-                            ledger.seal_allocation(("strict", feature_id))
-                    except (IndexError, KeyError, TypeError, ValueError):
-                        status = "invalid_strict_provenance"
-                    statuses[status] += 1
-                    if status != "accepted":
-                        failed_feature_ids.append(feature_id)
+                            status = result.status
+                            if status == "accepted":
+                                ledger.seal_allocation(("strict", feature_id))
+                        except (IndexError, KeyError, TypeError, ValueError):
+                            status = "invalid_strict_provenance"
+                        statuses[status] += 1
+                        if status != "accepted":
+                            failed_feature_ids.append(feature_id)
+                finally:
+                    for arr in (metadata, point_indices, intensities):
+                        mmap_obj = getattr(arr, "_mmap", None)
+                        if mmap_obj is not None:
+                            mmap_obj.close()
+                    del metadata, point_indices, intensities
         finally:
             _remove_strict_footprint_artifacts(artifact_directory)
     else:

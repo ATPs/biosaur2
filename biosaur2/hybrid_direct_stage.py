@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 
+from ._native_backend import get_native_module
+from .compact_hills import ensure_csr_hills, has_csr_hills
 from .hybrid_runtime import *
 from .residual import ResidualMS1Ledger
 
@@ -66,7 +68,10 @@ def _prepare_and_run_direct_stage(*, run_id, ingestion, assay_result, strict_con
     residual_ledger = ResidualMS1Ledger(ingestion.raw_ms1_store)
     residual_allocation_status_counts = Counter()
     strict_ownership = _allocate_strict_feature_population(
-        residual_ledger, strict_records, workers=int(args.get("nprocs", 1))
+        residual_ledger,
+        strict_records,
+        workers=int(args.get("nprocs", 1)),
+        temp_dir=args.get("_temp_dir"),
     )
     for status, count in strict_ownership["status_counts"].items():
         residual_allocation_status_counts["strict_" + status] += count
@@ -493,8 +498,95 @@ def _quantify_direct_stage(run_id, args, state):
         )
         for feature_id, assays in support.items()
     }
-    workers = min(int(args.get("nprocs", 1)), len(strict_records))
-    if workers > 1:
+    workers = max(1, min(int(args.get("nprocs", 1) or 1), len(strict_records)))
+    native = get_native_module()
+    use_native_quant = False
+    if native is not None and strict_records:
+        checked_hills = set()
+        checked_rt = set()
+        use_native_quant = True
+        for record in strict_records:
+            hills = record["hills"]
+            hid = id(hills)
+            if hid not in checked_hills:
+                checked_hills.add(hid)
+                if not (
+                    isinstance(hills, dict)
+                    and (
+                        has_csr_hills(hills)
+                        or (
+                            "hills_scan_lists" in hills
+                            and "hills_intensity_array" in hills
+                        )
+                    )
+                ):
+                    use_native_quant = False
+                    break
+            rt_dict = record["rt_by_local"]
+            rid = id(rt_dict)
+            if rid not in checked_rt:
+                checked_rt.add(rid)
+                if not all(isinstance(k, int) and k >= 0 for k in rt_dict):
+                    use_native_quant = False
+                    break
+    if use_native_quant:
+        ctx_id_to_idx = {}
+        contexts_csr = []
+        specs = []
+        for record in strict_records:
+            hills = record["hills"]
+            rt_dict = record["rt_by_local"]
+            key = (id(hills), id(rt_dict))
+            ctx_idx = ctx_id_to_idx.get(key)
+            if ctx_idx is None:
+                ctx_idx = len(contexts_csr)
+                ctx_id_to_idx[key] = ctx_idx
+                csr = ensure_csr_hills(hills)
+                max_k = max(rt_dict) if rt_dict else -1
+                rt_arr = np.zeros(max_k + 1, dtype=np.float64)
+                for k, v in rt_dict.items():
+                    rt_arr[int(k)] = float(v)
+                contexts_csr.append(
+                    (
+                        np.asarray(csr["offsets"], dtype=np.int64),
+                        np.asarray(csr["scans"], dtype=np.int32),
+                        np.asarray(csr["intensity"], dtype=np.float64),
+                        rt_arr,
+                    )
+                )
+            cand = record["candidate"]
+            fid = int(record["feature_id"])
+            psm_c, ms2_c = support_counts.get(fid, (0, 0))
+            iso_list = cand["isotopes"]
+            iso_indices = [int(v["isotope_idx"]) for v in iso_list]
+            if len(iso_list) == 1:
+                mass_err = float(iso_list[0]["mass_diff_ppm"])
+            else:
+                mass_err = float(np.median([v["mass_diff_ppm"] for v in iso_list]))
+            cos_val = float(cand.get("cos_cor_isotopes", 0.0))
+            specs.append(
+                (
+                    fid,
+                    ctx_idx,
+                    int(cand["monoisotope idx"]),
+                    iso_indices,
+                    cos_val,
+                    cos_val,
+                    mass_err,
+                    int(psm_c),
+                    int(ms2_c),
+                )
+            )
+        strict_quant_rows = native.quantify_strict_features_native(
+            str(run_id),
+            FEATURE_ORIGIN_STRICT_UNTARGETED,
+            str(args.get("quant_method", "envelope_area")),
+            str(args.get("feature_baseline", "edge_linear")),
+            contexts_csr,
+            specs,
+            workers,
+        )
+    elif workers > 1:
         strict_quant_rows = []
         for batch in run_process_tasks(
             _strict_quantification_task,

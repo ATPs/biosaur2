@@ -21,6 +21,9 @@ jobs:
         CIBW_BUILD: "cp312-*"
         CIBW_SKIP: "*-win32 *_i686 pp*"
         CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
+        CIBW_ENVIRONMENT_LINUX: 'PATH="$HOME/.cargo/bin:$PATH" BIOSAUR2_REQUIRE_RUST=1'
+        CIBW_BEFORE_ALL_LINUX: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+        CIBW_ENVIRONMENT_WINDOWS: "BIOSAUR2_REQUIRE_RUST=1"
     - name: Check Linux wheel runtime paths
       if: matrix.os == 'ubuntu-latest'
       run: python tools/check_linux_wheel_rpath.py wheelhouse/*.whl
