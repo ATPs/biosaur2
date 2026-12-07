@@ -148,8 +148,8 @@ fn prepare_scan(
 ) -> ScanPrep {
     let n = mz.len();
     let mut order: Vec<u32> = (0..n as u32).collect();
-    // Match `np.argsort(intensity)[::-1]`: sort descending by intensity, breaking ties
-    // by larger original index (reversing a stable ascending sort).
+    // Sort by descending intensity, with descending point index as a deterministic
+    // tie-break. NumPy's default argsort does not guarantee the same tie order.
     order.sort_by(|&a, &b| {
         intensity[b as usize]
             .total_cmp(&intensity[a as usize])

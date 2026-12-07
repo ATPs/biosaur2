@@ -3,6 +3,7 @@ from biosaur2.postprocess_cache import (
     local_candidate_fingerprint,
     save_local_candidate_pairs,
 )
+from biosaur2 import postprocess_cache
 
 
 def _event(event_id, mz):
@@ -59,3 +60,32 @@ def test_local_candidate_cache_reuses_only_the_exact_residual_state(tmp_path):
     )
     assert missing is None
     assert changed_path != path
+
+
+def test_local_candidate_fingerprint_tracks_native_backend(tmp_path, monkeypatch):
+    source = tmp_path / "run.mzML"
+    source.write_bytes(b"source")
+    targets = [_event(1, 500.0)]
+    decoys = [_event(1, 520.0)]
+    common = {
+        "stage": "generic_standard",
+        "target_events": targets,
+        "decoy_events": decoys,
+        "options": {"ppm": 10.0},
+        "residual_state": "state-a",
+        "raw_scan_count": 5,
+        "raw_point_count": 10,
+    }
+    backend = {"engine": "rust", "rust_extension_sha256": "first"}
+    monkeypatch.setattr(
+        postprocess_cache, "backend_fingerprint", lambda: backend.copy()
+    )
+    native = local_candidate_fingerprint(source, **common)
+    backend["rust_extension_sha256"] = "second"
+    rust_changed = local_candidate_fingerprint(source, **common)
+    backend["engine"] = "python-cython"
+    backend["rust_extension_sha256"] = None
+    fallback = local_candidate_fingerprint(source, **common)
+
+    assert native["native_backend"] != rust_changed["native_backend"]
+    assert rust_changed["native_backend"] != fallback["native_backend"]

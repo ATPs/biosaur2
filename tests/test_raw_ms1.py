@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from biosaur2 import preprocessing, utils
+from biosaur2 import preprocessing, raw_ms1, utils
 from biosaur2.main import (
     FINAL_RESIDUAL_CALIBRATION_MAX_SIGMA,
     _detect_final_residual_strict,
@@ -366,6 +366,17 @@ def test_raw_ms1_cache_rejects_precanonical_scan_id_version(tmp_path):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(IncompatibleRawMS1CacheError):
+        load_raw_ms1_cache(cache, source)
+
+
+def test_raw_ms1_cache_rejects_a_different_backend(tmp_path, monkeypatch):
+    source = tmp_path / "run.mzML.gz"
+    source.write_bytes(b"source")
+    store = preprocessing.RawMS1StoreBuilder().finalize()
+    monkeypatch.setattr(raw_ms1, "backend_fingerprint", lambda: {"engine": "rust"})
+    cache = save_raw_ms1_cache(store, tmp_path / "raw-cache", source)
+    monkeypatch.setattr(raw_ms1, "backend_fingerprint", lambda: {"engine": "python-cython"})
+    with pytest.raises(IncompatibleRawMS1CacheError, match="backend changed"):
         load_raw_ms1_cache(cache, source)
 
 

@@ -13,6 +13,7 @@ from biosaur2.schema import compact_schemas
 from biosaur2.project import (
     _command_for_run,
     _command_worker_allocation,
+    _backend_only_signature_change,
     _project_worker,
     _local_resume_option_signature,
     _resume_option_signature,
@@ -434,6 +435,66 @@ def test_local_resume_tracks_weak_sidecar_options_only():
         ("external_weak_max_strong_overlap", 0.25),
     ):
         assert signature != _local_resume_option_signature({**base, key: value})
+
+
+def test_project_resume_tracks_per_run_backend_and_preserves_unknown_history(
+    tmp_path,
+):
+    import duckdb
+
+    database = tmp_path / "project-backends.duckdb"
+    current_backend = {"engine": "rust", "rust_extension_sha256": "current"}
+    recorded_backend = {"engine": "python-cython", "rust_extension_sha256": None}
+    with duckdb.connect(str(database)) as connection:
+        connection.execute(
+            "CREATE TABLE project_metadata (key VARCHAR, value_json VARCHAR)"
+        )
+        connection.execute(
+            "INSERT INTO project_metadata VALUES (?, ?), (?, ?)",
+            [
+                "resolved_options",
+                json.dumps({"mode": "legacy", "_native_backend": current_backend}),
+                "run_native_backends",
+                json.dumps({"known": recorded_backend, "unknown": None}),
+            ],
+        )
+        connection.execute(
+            "CREATE TABLE runs (run_id VARCHAR, input_fingerprint_json VARCHAR, "
+            "command_json VARCHAR, status VARCHAR)"
+        )
+        connection.execute(
+            "INSERT INTO runs VALUES ('known', '{}', '[]', 'success'), "
+            "('unknown', '{}', '[]', 'skipped_resume')"
+        )
+
+    successful = _read_successful_runs(database)
+
+    assert successful["known"]["native_backend"] == recorded_backend
+    assert successful["known"]["project_option_signature"]["_native_backend"] == recorded_backend
+    assert successful["unknown"]["native_backend"] is None
+    assert "_native_backend" not in successful["unknown"]["project_option_signature"]
+
+
+def test_backend_change_alone_is_identified_for_safe_project_rebuild():
+    previous = {
+        "mode": "hybrid",
+        "max_charge": 7,
+        "_native_backend": {
+            "engine": "python-cython",
+            "rust_extension_sha256": None,
+        },
+    }
+    current = {
+        **previous,
+        "_native_backend": {
+            "engine": "rust",
+            "rust_extension_sha256": "new-binary",
+        },
+    }
+
+    assert _backend_only_signature_change(previous, current)
+    current["max_charge"] = 8
+    assert not _backend_only_signature_change(previous, current)
 
 
 def test_resume_command_ignores_worker_and_cache_location():

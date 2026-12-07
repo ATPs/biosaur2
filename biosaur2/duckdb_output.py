@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+import shutil
+import tempfile
 import time
 from typing import Any, Dict, Iterable, Mapping
 
@@ -80,6 +82,7 @@ class DuckDBOutputManager:
         self._preflight()
         self.staging_path = self._staging_path()
         self.connection = None
+        self.spill_directory = None
         self.temp_outputs: Dict[str, Path] = {}
         self.provenance = None
         self._staged = False
@@ -267,10 +270,14 @@ class DuckDBOutputManager:
         self.connection.execute("SET threads TO %d" % self.duckdb_threads)
         temp_root = self.args.get("_temp_dir") or self.args.get("_cache_workspace")
         if temp_root:
-            spill_dir = Path(temp_root) / "duckdb_tmp"
-            spill_dir.mkdir(parents=True, exist_ok=True)
+            spill_root = Path(temp_root) / "duckdb_tmp"
+            spill_root.mkdir(parents=True, exist_ok=True)
+            self.spill_directory = Path(
+                tempfile.mkdtemp(prefix="connection-", dir=str(spill_root))
+            )
             self.connection.execute(
-                "SET temp_directory = %s" % _quoted_sql_string(str(spill_dir))
+                "SET temp_directory = %s"
+                % _quoted_sql_string(str(self.spill_directory))
             )
         for table_name in self.table_names:
             registration = "_schema_" + table_name
@@ -513,6 +520,7 @@ class DuckDBOutputManager:
             self.ms2_sink.close()
         self.connection.close()
         self.connection = None
+        self._cleanup_spill_directory()
         for sink in self.tsv_sinks.values():
             sink.close()
         if not self.database_mode:
@@ -542,6 +550,7 @@ class DuckDBOutputManager:
         if self.connection is not None:
             self.connection.close()
             self.connection = None
+        self._cleanup_spill_directory()
         self.staging_path.unlink(missing_ok=True)
         for path in self.temp_outputs.values():
             path.unlink(missing_ok=True)
@@ -549,6 +558,11 @@ class DuckDBOutputManager:
             sink.abort()
         if self.ms2_sink is not None:
             self.ms2_sink.abort()
+
+    def _cleanup_spill_directory(self):
+        if self.spill_directory is not None:
+            shutil.rmtree(self.spill_directory, ignore_errors=True)
+            self.spill_directory = None
 
 
 def uses_duckdb(args: Mapping[str, Any]) -> bool:

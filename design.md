@@ -424,6 +424,9 @@ For overlapping envelopes:
    or ambiguity;
 6. no candidate may subtract more intensity than exists.
 
+The two-component fit uses QR factorization to evaluate conditioning and to
+preserve the independent signal in nearly parallel basis traces.
+
 The design intentionally does not claim universal decomposition. Some overlap
 regions are mathematically underdetermined from the observed MS1 data.
 
@@ -538,10 +541,12 @@ or failure. This avoids sending million-element Python lists through process
 queues while preserving deterministic hill IDs.
 
 Cache keys include source fingerprints, scientific parameters and relevant
-implementation signatures. Scheduling-only/downstream options do not
-unnecessarily invalidate upstream caches. A stale or partially published cache
-is rejected rather than reused. Outputs and cache directories use staging plus
-atomic publication.
+implementation signatures. Raw MS1, strict-stage and local-candidate caches
+include the kernel backend and the Rust extension's checksum when it is active.
+Scheduling-only and downstream options preserve upstream cache compatibility.
+Biosaur2 rejects stale or partially published caches and publishes outputs and
+cache directories atomically. Each DuckDB output connection has a private spill
+directory under the invocation's temporary workspace.
 
 `--cache-dir` defines one root for all cache layers in single-run and project
 processing. The default root is `.biosaur2_cache` in the current directory.
@@ -597,7 +602,10 @@ recovery, so large Projects do not rewrite a growing global checkpoint after
 every completion. The adjacent append-only `scheduler-events.jsonl` records
 start, completion, memory-preemption and summary history. It is diagnostic and
 seeds memory estimates after resume; only atomic per-run records determine
-which outputs are complete.
+which outputs are complete. Per-run backend records make a changed kernel
+backend rerun only completed outputs whose input, command and other scientific
+options still match. Historical records without backend metadata remain
+backend-unknown and keep the prior resume behavior.
 CLI startup fixes implicit OpenMP, BLAS, NumExpr, vecLib and Arrow CPU/I/O pools
 at one thread before numerical modules load. DuckDB output staging closes its
 unused host-sized default scheduler and opens a connection limited to the run's

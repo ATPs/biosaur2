@@ -15,8 +15,9 @@ import tempfile
 
 import numpy as np
 
+from ._native_backend import backend_fingerprint
 from .raw_ms1 import source_fingerprint
-STRICT_STAGE_CACHE_VERSION = 4
+STRICT_STAGE_CACHE_VERSION = 5
 PAYLOAD_NAME = "strict_stage.pkl"
 MANIFEST_NAME = "manifest.json"
 logger = logging.getLogger(__name__)
@@ -116,6 +117,7 @@ def strict_stage_fingerprint(source_path, args):
         "source_fingerprint": source_fingerprint(source_path),
         "upstream_arguments": strict_stage_argument_signature(args),
         "implementation_signature": _implementation_signature(),
+        "native_backend": backend_fingerprint(),
     }
 
 

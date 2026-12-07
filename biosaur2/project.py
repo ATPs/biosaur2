@@ -25,6 +25,7 @@ from .parallel import (
     physical_memory_bytes,
     run_adaptive_process_tasks,
 )
+from ._native_backend import backend_fingerprint
 from .thread_runtime import configure_cli_thread_pools
 from .project_manifest import read_manifest
 from .raw_ms1 import source_fingerprint
@@ -114,6 +115,20 @@ def _local_resume_option_signature(options):
         if key.startswith("external_") and key not in local_external_options:
             signature.pop(key, None)
     return signature
+
+
+def _backend_only_signature_change(previous, current):
+    """Return whether the recorded kernel backend is the only option change."""
+
+    if "_native_backend" not in previous or "_native_backend" not in current:
+        return False
+    if previous["_native_backend"] == current["_native_backend"]:
+        return False
+    previous_options = dict(previous)
+    current_options = dict(current)
+    previous_options.pop("_native_backend")
+    current_options.pop("_native_backend")
+    return previous_options == current_options
 
 
 def _checkpoint_identity(manifest, output_dir, database, options):
@@ -384,7 +399,9 @@ def _read_successful_runs(database):
             prior_options = json.loads(
                 metadata.get("resolved_options", "{}")
             )
-            option_signature = _local_resume_option_signature(prior_options)
+            run_native_backends = json.loads(
+                metadata.get("run_native_backends", "{}")
+            )
             run_columns = {
                 row[1]
                 for row in connection.execute("PRAGMA table_info('runs')").fetchall()
@@ -394,22 +411,30 @@ def _read_successful_runs(database):
                 if "peak_rss_kib" in run_columns
                 else "NULL, NULL, NULL"
             )
-            return {
-                row[0]: {
+            successful = {}
+            query = (
+                "SELECT run_id, input_fingerprint_json, command_json, "
+                + resource_columns
+                + " FROM runs "
+                "WHERE status IN ('success', 'skipped_resume')"
+            )
+            for row in connection.execute(query).fetchall():
+                option_signature = _local_resume_option_signature(prior_options)
+                native_backend = run_native_backends.get(row[0])
+                if native_backend is not None:
+                    option_signature["_native_backend"] = native_backend
+                else:
+                    option_signature.pop("_native_backend", None)
+                successful[row[0]] = {
                     "input_fingerprint": json.loads(row[1]),
                     "command": json.loads(row[2]),
                     "cpu_user_sec": row[3],
                     "cpu_system_sec": row[4],
                     "peak_rss_kib": row[5],
                     "project_option_signature": option_signature,
+                    "native_backend": native_backend,
                 }
-                for row in connection.execute(
-                    "SELECT run_id, input_fingerprint_json, command_json, "
-                    + resource_columns
-                    + " FROM runs "
-                    "WHERE status IN ('success', 'skipped_resume')"
-                ).fetchall()
-            }
+            return successful
     except Exception:
         return {}
 
@@ -974,6 +999,20 @@ def _write_project_database(
             [
                 ["project_schema_version", PROJECT_SCHEMA_VERSION],
                 ["resolved_options", json.dumps(options, sort_keys=True, default=str)],
+                [
+                    "run_native_backends",
+                    json.dumps(
+                        {
+                            results[index]["run_id"]: results[index].get(
+                                "native_backend"
+                            )
+                            for index in range(len(results))
+                            if results[index]["status"]
+                            in {"success", "skipped_resume"}
+                        },
+                        sort_keys=True,
+                    ),
+                ],
             ],
         )
         connection.execute("COMMIT")
@@ -991,6 +1030,7 @@ def _run_external_stage(runs, results, options):
 
 def run_project(manifest, output_dir, project_db, **options):
     runs = read_manifest(manifest)
+    options["_native_backend"] = backend_fingerprint()
     output_dir = Path(output_dir).resolve()
     database = Path(project_db).resolve()
     if options.get("write_ms1") is None:
@@ -1049,6 +1089,9 @@ def run_project(manifest, output_dir, project_db, **options):
                 "cpu_system_sec": result.get("cpu_system_sec"),
                 "peak_rss_kib": result.get("peak_rss_kib"),
                 "project_option_signature": record["project_option_signature"],
+                "native_backend": record["project_option_signature"].get(
+                    "_native_backend"
+                ),
             }
     input_fingerprints = {
         index: _input_fingerprint(run) for index, run in enumerate(runs)
@@ -1080,13 +1123,34 @@ def run_project(manifest, output_dir, project_db, **options):
             required_paths.append(paths["run_output"] or paths["identifications"])
         if options.get("write_ms1"):
             required_paths.append(paths["run_output"] or paths["ms1"])
-        resume_valid = (
+        current_option_signature = _local_resume_option_signature(options)
+        if resume_record is not None and resume_record.get("native_backend") is None:
+            current_option_signature.pop("_native_backend", None)
+        same_input = (
             resume_record is not None
             and resume_record["input_fingerprint"] == input_fingerprints[index]
+        )
+        same_command = (
+            resume_record is not None
             and _scientific_command(resume_record["command"])
             == _scientific_command(command)
+        )
+        backend_rebuild = (
+            same_input
+            and same_command
+            and resume_record.get("native_backend") is not None
+            and _backend_only_signature_change(
+                resume_record.get("project_option_signature", {}),
+                _local_resume_option_signature(options),
+            )
+            and all(Path(path).is_file() for path in required_paths)
+        )
+        resume_valid = (
+            resume_record is not None
+            and same_input
+            and same_command
             and resume_record.get("project_option_signature")
-            == _local_resume_option_signature(options)
+            == current_option_signature
             and all(Path(path).is_file() for path in required_paths)
         )
         if resume_valid:
@@ -1102,6 +1166,7 @@ def run_project(manifest, output_dir, project_db, **options):
                 "peak_rss_kib": resume_record.get("peak_rss_kib"),
                 "paths": paths,
                 "command": resume_record["command"],
+                "native_backend": resume_record.get("native_backend"),
             }
             continue
         tasks.append(
@@ -1119,7 +1184,7 @@ def run_project(manifest, output_dir, project_db, **options):
                     "temp_dir": options.get("temp_dir"),
                     "force_overwrite": bool(
                         checkpoint and checkpoint.run_record(run.run_id)
-                    ),
+                    ) or backend_rebuild,
                 },
             )
         )
@@ -1297,6 +1362,11 @@ def run_project(manifest, output_dir, project_db, **options):
             len(value.get("stderr_tail", "")),
         )
         results[manifest_index] = value
+        if (
+            value.get("status") == "success"
+            and "native_backend" not in value
+        ):
+            value["native_backend"] = options["_native_backend"]
     for index, run in enumerate(runs):
         if index not in results:
             results[index] = {

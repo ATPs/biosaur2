@@ -42,3 +42,20 @@ def test_nnls_recovers_identifiable_components_and_rejects_rank_deficiency():
     )
     assert ambiguous.status == "unidentifiable"
     assert np.sum(ambiguous.modeled) == 0.0
+
+
+def test_nnls_accepts_a_fit_for_nearly_parallel_identifiable_columns():
+    delta = 5e-8
+    design = np.array([[1.0, 1.0], [1.0, 1.0 + delta], [1.0, 1.0 - delta]])
+    observed = design @ np.array([0.2, 0.8])
+
+    result = nonnegative_deconvolution(design, observed)
+
+    assert result.status == "accepted"
+    assert result.intensity_conserved
+    np.testing.assert_allclose(result.condition_number, np.linalg.cond(design))
+    np.testing.assert_allclose(result.coefficients, [0.2, 0.8], atol=1e-7, rtol=0)
+    np.testing.assert_allclose(result.modeled, observed, atol=1e-12, rtol=0)
+    assert nonnegative_deconvolution(
+        design, observed, condition_max=1e7
+    ).status == "unidentifiable"

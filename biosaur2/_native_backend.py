@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 from types import ModuleType
 from typing import Optional
 
@@ -36,3 +38,21 @@ def get_native_module() -> Optional[ModuleType]:
 
 def native_available() -> bool:
     return get_native_module() is not None
+
+
+def backend_fingerprint() -> dict[str, Optional[str]]:
+    """Identify the active kernel backend and the loaded Rust binary, if any."""
+
+    native = get_native_module()
+    if native is None:
+        return {"engine": "python-cython", "rust_extension_sha256": None}
+
+    extension = Path(native.__file__).resolve()
+    digest = hashlib.sha256()
+    with extension.open("rb") as handle:
+        while True:
+            block = handle.read(8 * 1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return {"engine": "rust", "rust_extension_sha256": digest.hexdigest()}

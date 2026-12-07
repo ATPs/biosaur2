@@ -9,6 +9,7 @@ import pytest
 
 from biosaur2 import utils
 from biosaur2 import stage_cache
+from biosaur2 import _native_backend
 from biosaur2.stage_cache import (
     build_strict_stage_payload,
     invalidate_stale_strict_stage_cache,
@@ -216,6 +217,47 @@ def test_stage_signature_tracks_pasef_float64():
     assert strict_stage_argument_signature(_args()) != strict_stage_argument_signature(
         _args(pasef_float64=True)
     )
+
+
+def test_native_backend_fingerprint_tracks_loaded_binary_and_disable_flag(
+    tmp_path, monkeypatch
+):
+    extension = tmp_path / "_native.so"
+    extension.write_bytes(b"first native build")
+    monkeypatch.setattr(
+        _native_backend,
+        "_CACHED_MODULE",
+        SimpleNamespace(__file__=str(extension)),
+    )
+
+    first = _native_backend.backend_fingerprint()
+    extension.write_bytes(b"second native build")
+    second = _native_backend.backend_fingerprint()
+
+    assert first["engine"] == "rust"
+    assert first["rust_extension_sha256"] != second["rust_extension_sha256"]
+    monkeypatch.setenv("BIOSAUR2_DISABLE_RUST", "1")
+    assert _native_backend.backend_fingerprint() == {
+        "engine": "python-cython",
+        "rust_extension_sha256": None,
+    }
+
+
+def test_strict_stage_fingerprint_tracks_native_backend(tmp_path, monkeypatch):
+    source = tmp_path / "run.mzML"
+    source.write_bytes(b"source")
+    backend = {"engine": "rust", "rust_extension_sha256": "first"}
+    monkeypatch.setattr(stage_cache, "backend_fingerprint", lambda: backend.copy())
+    native = stage_cache.strict_stage_fingerprint(source, _args())
+
+    backend["rust_extension_sha256"] = "second"
+    rust_changed = stage_cache.strict_stage_fingerprint(source, _args())
+    backend["engine"] = "python-cython"
+    backend["rust_extension_sha256"] = None
+    fallback = stage_cache.strict_stage_fingerprint(source, _args())
+
+    assert native["native_backend"] != rust_changed["native_backend"]
+    assert rust_changed["native_backend"] != fallback["native_backend"]
 
 
 def test_implementation_signature_supports_installed_compiled_extension(tmp_path):

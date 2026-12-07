@@ -24,7 +24,7 @@ pub(crate) struct ComponentRec {
 
 
 // ---------------------------------------------------------------------------
-// Fast closed-form 1D & 2D NNLS + exact condition number / rank
+// Small NNLS fits and condition/rank checks
 // ---------------------------------------------------------------------------
 
 struct DeconvOut {
@@ -76,71 +76,65 @@ fn deconv_1d(col0: &[f64], y: &[f64], cond_max: f64, cons_tol: f64) -> DeconvOut
 
 fn deconv_2d(col0: &[f64], col1: &[f64], y: &[f64], cond_max: f64, cons_tol: f64) -> DeconvOut {
     let n = col0.len();
-    let mut g00 = 0.0f64;
-    let mut g01 = 0.0f64;
-    let mut g11 = 0.0f64;
-    let mut b0 = 0.0f64;
-    let mut b1 = 0.0f64;
+    let unidentifiable = || DeconvOut {
+        status: "unidentifiable",
+        coeffs: [0.0, 0.0],
+        modeled: vec![0.0; n],
+    };
+    let mut norm0_sq = 0.0f64;
+    let mut col_dot = 0.0f64;
+    let mut signal_dot = 0.0f64;
     for i in 0..n {
-        let a = col0[i];
-        let b = col1[i];
-        let yi = y[i];
-        g00 += a * a;
-        g01 += a * b;
-        g11 += b * b;
-        b0 += a * yi;
-        b1 += b * yi;
+        norm0_sq += col0[i] * col0[i];
+        col_dot += col0[i] * col1[i];
+        signal_dot += col0[i] * y[i];
+    }
+    let norm0 = norm0_sq.sqrt();
+    if n < 2 || norm0 == 0.0 || !norm0.is_finite() {
+        return unidentifiable();
     }
 
-    let tr = g00 + g11;
-    let diff = g00 - g11;
-    let disc = (diff * diff + 4.0 * g01 * g01).sqrt();
-    let lam_max = 0.5 * (tr + disc);
-    let det = g00 * g11 - g01 * g01;
-    let lam_min = if lam_max > 0.0 {
-        (det / lam_max).max(0.0)
-    } else {
-        0.0
-    };
-    let s1 = lam_max.sqrt();
-    let s2 = lam_min.sqrt();
+    // Apply a Householder reflector to QR-factor the two nonnegative basis
+    // columns. This preserves the part of col1 orthogonal to col0 even when
+    // the columns are nearly parallel.
+    let r00 = -norm0;
+    let r01 = -col_dot / norm0;
+    let z0 = -signal_dot / norm0;
+    let reflector_head = col0[0] + norm0;
+    let col_shift = (col1[0] - r01) / reflector_head;
+    let signal_shift = (y[0] - z0) / reflector_head;
+    let mut norm_tail_sq = 0.0f64;
+    let mut tail_dot = 0.0f64;
+    for i in 1..n {
+        let col_tail = (-col_shift).mul_add(col0[i], col1[i]);
+        let signal_tail = (-signal_shift).mul_add(col0[i], y[i]);
+        norm_tail_sq += col_tail * col_tail;
+        tail_dot += col_tail * signal_tail;
+    }
+    let r11 = norm_tail_sq.sqrt();
+    let s1 = 0.5 * ((r00 + r11).hypot(r01) + (r00 - r11).hypot(r01));
+    let s2 = (r00 / s1 * r11).abs();
     let cond = if s2 > 0.0 { s1 / s2 } else { f64::INFINITY };
     let rank_tol = s1 * (n.max(2) as f64) * f64::EPSILON;
-    if s2 <= rank_tol || !cond.is_finite() || cond > cond_max || det <= 0.0 {
-        return DeconvOut {
-            status: "unidentifiable",
-            coeffs: [0.0, 0.0],
-            modeled: vec![0.0; n],
-        };
+    if s2 <= rank_tol || !cond.is_finite() || cond > cond_max {
+        return unidentifiable();
     }
 
-    // Exact 2-variable NNLS via active-set enumeration
-    let u0 = (g11 * b0 - g01 * b1) / det;
-    let u1 = (-g01 * b0 + g00 * b1) / det;
+    let z1 = tail_dot / r11;
+    let u1 = z1 / r11;
+    let u0 = (z0 - r01 * u1) / r00;
     let (c0, c1) = if u0 >= 0.0 && u1 >= 0.0 {
         (u0, u1)
     } else {
-        let obj = |x0: f64, x1: f64| -> f64 {
-            g00 * x0 * x0 + 2.0 * g01 * x0 * x1 + g11 * x1 * x1 - 2.0 * (b0 * x0 + b1 * x1)
-        };
-        let mut best = (0.0f64, 0.0f64);
-        let mut best_obj = 0.0f64;
-        if g00 > 0.0 {
-            let x0 = (b0 / g00).max(0.0);
-            let o = obj(x0, 0.0);
-            if o < best_obj {
-                best_obj = o;
-                best = (x0, 0.0);
-            }
+        // On either axis the squared projection gives the reduction in error.
+        let norm1 = r01.hypot(r11);
+        let gain0 = (-z0).max(0.0);
+        let gain1 = ((r01 / norm1) * z0 + (r11 / norm1) * z1).max(0.0);
+        if gain0 >= gain1 {
+            (gain0 / norm0, 0.0)
+        } else {
+            (0.0, gain1 / norm1)
         }
-        if g11 > 0.0 {
-            let x1 = (b1 / g11).max(0.0);
-            let o = obj(0.0, x1);
-            if o < best_obj {
-                best = (0.0, x1);
-            }
-        }
-        best
     };
 
     let mut modeled = Vec::with_capacity(n);
@@ -165,6 +159,31 @@ fn deconv_2d(col0: &[f64], col1: &[f64], y: &[f64], cond_max: f64, cons_tol: f64
         },
         coeffs: [c0, c1],
         modeled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deconv_2d;
+
+    #[test]
+    fn fits_nearly_parallel_identifiable_columns() {
+        let delta = 5e-8;
+        let col0 = [1.0; 3];
+        let col1 = [1.0, 1.0 + delta, 1.0 - delta];
+        let observed = col1.map(|value| 0.2 + 0.8 * value);
+
+        let fit = deconv_2d(&col0, &col1, &observed, 1e8, 1e-8);
+        assert_eq!(fit.status, "accepted");
+        assert!((fit.coeffs[0] - 0.2).abs() < 1e-7);
+        assert!((fit.coeffs[1] - 0.8).abs() < 1e-7);
+        for (&modeled, &actual) in fit.modeled.iter().zip(observed.iter()) {
+            assert!((modeled - actual).abs() < 1e-12);
+        }
+        assert_eq!(
+            deconv_2d(&col0, &col1, &observed, 1e7, 1e-8).status,
+            "unidentifiable"
+        );
     }
 }
 

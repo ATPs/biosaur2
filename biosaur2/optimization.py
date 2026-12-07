@@ -145,6 +145,15 @@ def nonnegative_deconvolution(
             "no_components", np.empty(0), np.zeros_like(signal), signal.copy(), np.inf, True
         )
     n_rows, n_cols = matrix.shape
+    if n_cols == 2 and n_rows < 2:
+        return DeconvolutionResult(
+            "unidentifiable",
+            np.zeros(2, dtype=np.float64),
+            np.zeros_like(signal),
+            signal.copy(),
+            np.inf,
+            True,
+        )
     if n_cols == 1:
         col0 = matrix[:, 0]
         g00 = float(np.dot(col0, col0))
@@ -176,20 +185,15 @@ def nonnegative_deconvolution(
     if n_cols == 2:
         col0 = matrix[:, 0]
         col1 = matrix[:, 1]
-        g00 = float(np.dot(col0, col0))
-        g01 = float(np.dot(col0, col1))
-        g11 = float(np.dot(col1, col1))
-        tr = g00 + g11
-        diff = g00 - g11
-        disc = float(np.hypot(diff, 2.0 * g01))
-        lam_max = 0.5 * (tr + disc)
-        det = g00 * g11 - g01 * g01
-        lam_min = max(0.0, det / lam_max) if lam_max > 0.0 else 0.0
-        s1 = float(np.sqrt(lam_max))
-        s2 = float(np.sqrt(lam_min))
+        # QR keeps the condition check and fit stable for nearly parallel columns.
+        orthogonal, triangular = np.linalg.qr(matrix)
+        r00, r01 = map(float, triangular[0])
+        r11 = float(triangular[1, 1])
+        s1 = 0.5 * (np.hypot(r00 + r11, r01) + np.hypot(r00 - r11, r01))
+        s2 = abs(r00 / s1 * r11) if s1 > 0.0 else 0.0
         condition = s1 / s2 if s2 > 0.0 else np.inf
         rank_tol = s1 * max(n_rows, 2) * np.finfo(np.float64).eps
-        if s2 <= rank_tol or not np.isfinite(condition) or condition > condition_max or det <= 0.0:
+        if s2 <= rank_tol or not np.isfinite(condition) or condition > condition_max:
             return DeconvolutionResult(
                 "unidentifiable",
                 np.zeros(2, dtype=np.float64),
@@ -198,24 +202,20 @@ def nonnegative_deconvolution(
                 condition,
                 True,
             )
-        b0 = float(np.dot(col0, signal))
-        b1 = float(np.dot(col1, signal))
-        u0 = (g11 * b0 - g01 * b1) / det
-        u1 = (-g01 * b0 + g00 * b1) / det
+        z0, z1 = map(float, orthogonal.T @ signal)
+        u1 = z1 / r11
+        u0 = (z0 - r01 * u1) / r00
         if u0 >= 0.0 and u1 >= 0.0:
             c0, c1 = u0, u1
         else:
-            c0, c1, best_obj = 0.0, 0.0, 0.0
-            if g00 > 0.0:
-                x0 = max(0.0, b0 / g00)
-                obj0 = g00 * x0 * x0 - 2.0 * b0 * x0
-                if obj0 < best_obj:
-                    c0, c1, best_obj = x0, 0.0, obj0
-            if g11 > 0.0:
-                x1 = max(0.0, b1 / g11)
-                obj1 = g11 * x1 * x1 - 2.0 * b1 * x1
-                if obj1 < best_obj:
-                    c0, c1 = 0.0, x1
+            # On either axis the squared projection gives the reduction in error.
+            norm1 = float(np.hypot(r01, r11))
+            gain0 = max(0.0, z0 * np.sign(r00))
+            gain1 = max(0.0, (r01 / norm1) * z0 + (r11 / norm1) * z1)
+            if gain0 >= gain1:
+                c0, c1 = gain0 / abs(r00), 0.0
+            else:
+                c0, c1 = 0.0, gain1 / norm1
         coefficients = np.array([c0, c1], dtype=np.float64)
         modeled = col0 * c0 + col1 * c1
         residual = signal - modeled

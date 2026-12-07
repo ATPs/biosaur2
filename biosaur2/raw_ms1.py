@@ -16,10 +16,10 @@ from typing import Optional
 import numpy as np
 
 from .cutils import extract_traces_values
-from ._native_backend import get_native_module
+from ._native_backend import backend_fingerprint, get_native_module
 
 
-RAW_MS1_CACHE_VERSION = 2
+RAW_MS1_CACHE_VERSION = 3
 _CACHE_ARRAYS = (
     "offsets",
     "mz",
@@ -357,6 +357,7 @@ def save_raw_ms1_cache(store: RawMS1Store, directory, source_path):
         manifest = {
             "cache_version": RAW_MS1_CACHE_VERSION,
             "source_fingerprint": source_fingerprint(source_path),
+            "native_backend": backend_fingerprint(),
             "scan_count": store.scan_count,
             "point_count": store.point_count,
             "intensity_dtype": str(store.intensity.dtype),
@@ -384,6 +385,8 @@ def load_raw_ms1_cache(
         raise IncompatibleRawMS1CacheError(
             "unsupported raw MS1 cache version"
         )
+    if manifest.get("native_backend") != backend_fingerprint():
+        raise IncompatibleRawMS1CacheError("raw MS1 cache backend changed")
     cached_dtype = manifest.get("intensity_dtype", "float64")
     if (
         expected_intensity_dtype is not None

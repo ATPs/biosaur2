@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 
+from ._native_backend import backend_fingerprint
 from .raw_ms1 import source_fingerprint
 from .generic_association import C13_C12_MASS_DIFF
 
@@ -19,7 +20,7 @@ from .generic_association import C13_C12_MASS_DIFF
 logger = logging.getLogger(__name__)
 
 
-LOCAL_CANDIDATE_CACHE_VERSION = 2
+LOCAL_CANDIDATE_CACHE_VERSION = 3
 NATIVE_GENERIC_LOCAL_ABI = "generic-component-metrics-v1"
 PAYLOAD_NAME = "candidate_pairs.pkl"
 MANIFEST_NAME = "manifest.json"
@@ -102,6 +103,7 @@ def local_candidate_fingerprint(
         "cache_version": LOCAL_CANDIDATE_CACHE_VERSION,
         "source_fingerprint": source_fingerprint(source_path),
         "implementation_signature": _implementation_signature(),
+        "native_backend": backend_fingerprint(),
         "stage": str(stage),
         "target_event_signature": _event_signature(target_events),
         "decoy_event_signature": _event_signature(decoy_events),

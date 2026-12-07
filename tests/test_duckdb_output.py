@@ -257,6 +257,46 @@ def test_duckdb_staging_database_uses_cache_workspace(tmp_path):
     manager.abort()
 
 
+def test_duckdb_connections_use_private_spill_directories_and_clean_them(tmp_path):
+    temp_root = tmp_path / "shared-temp"
+    first_output = tmp_path / "first"
+    second_output = tmp_path / "second"
+    first_output.mkdir()
+    second_output.mkdir()
+    first = DuckDBOutputManager(
+        _args(first_output, database=True, _temp_dir=str(temp_root))
+    )
+    second = DuckDBOutputManager(
+        _args(second_output, database=True, _temp_dir=str(temp_root))
+    )
+
+    try:
+        first._ensure_connection()
+        second._ensure_connection()
+        first_spill = first.spill_directory
+        second_spill = second.spill_directory
+
+        assert first_spill is not None
+        assert second_spill is not None
+        assert first_spill != second_spill
+        assert first_spill.parent == second_spill.parent == temp_root / "duckdb_tmp"
+        assert first.connection.execute(
+            "SELECT current_setting('temp_directory')"
+        ).fetchone()[0] == str(first_spill)
+        assert second.connection.execute(
+            "SELECT current_setting('temp_directory')"
+        ).fetchone()[0] == str(second_spill)
+
+        first.finalize()
+        second.finalize()
+
+        assert not first_spill.exists()
+        assert not second_spill.exists()
+    finally:
+        first.abort()
+        second.abort()
+
+
 @pytest.mark.parametrize(
     ("updates", "expected_threads"),
     [({}, 1), ({"nprocs": 1}, 1), ({"nprocs": 4}, 4)],
