@@ -73,7 +73,7 @@ setup(
                             'Topic :: Scientific/Engineering :: Physics'],
     license              = 'Apache-2.0',
     packages             = find_packages(),
-    package_data         = {'biosaur2': ['data/*.json']},
+    package_data         = {'biosaur2': ['data/*.json', 'cutils.pyx']},
     entry_points         = {'console_scripts': ['biosaur2 = biosaur2.search:run',]},
     cmdclass             = {'build_ext': PortableBuildExt},
     )

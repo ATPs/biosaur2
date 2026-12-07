@@ -18,7 +18,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python -m pip install --upgrade pip
       - run: BIOSAUR2_REQUIRE_RUST=1 python -m pip install -e '.[duckdb]' pytest
-      - run: pytest -q --ignore=tests/test_project.py --ignore=tests/test_external_mbr.py
+      - run: python -m pytest -q --ignore=tests/test_project.py --ignore=tests/test_external_mbr.py
       - run: python -m pip install build
       - run: BIOSAUR2_REQUIRE_RUST=1 python -m build --wheel --outdir wheelhouse
       - run: python tools/check_linux_wheel_rpath.py wheelhouse/*.whl
+      - name: Check the Hybrid cache signature from the installed wheel
+        run: |
+          python -m pip install --force-reinstall --no-deps wheelhouse/*.whl
+          python -I -c 'from biosaur2.postprocess_cache import _implementation_signature; _implementation_signature()'
